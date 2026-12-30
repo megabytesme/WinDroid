@@ -331,12 +331,22 @@ void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
     if (w == sw && h == sh && pitch == u32(sw) * 4) {
         std::memcpy(shadow, pixels, size_t(sh) * pitch);
     } else {
-        for (i32 y = 0; y < sh; ++y) {
-            const i32 sy = static_cast<i32>(static_cast<i64>(y) * h / sh);
+        // Match dwmcore's CoreWindow placement: aspect-fit above the W10M navigation bar (~7.5% height).
+        const i32 avail_h = sh - (sh * 3 / 40);
+        i32 dst_w = static_cast<i32>(static_cast<i64>(avail_h) * w / h);
+        i32 dst_h = avail_h;
+        if (dst_w > sw) {
+            dst_w = sw;
+            dst_h = static_cast<i32>(static_cast<i64>(sw) * h / w);
+        }
+        const i32 dst_x = (sw - dst_w) / 2;
+        std::memset(shadow, 0, size_t(sw) * size_t(sh) * 4);
+        for (i32 y = 0; y < dst_h; ++y) {
+            const i32 sy = static_cast<i32>(static_cast<i64>(y) * h / dst_h);
             const u32* in = reinterpret_cast<const u32*>(pixels + u64(sy) * pitch);
-            u32* out = shadow + size_t(y) * size_t(sw);
-            for (i32 x = 0; x < sw; ++x) {
-                const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / sw);
+            u32* out = shadow + size_t(y) * size_t(sw) + dst_x;
+            for (i32 x = 0; x < dst_w; ++x) {
+                const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / dst_w);
                 out[x] = in[sx];
             }
         }
