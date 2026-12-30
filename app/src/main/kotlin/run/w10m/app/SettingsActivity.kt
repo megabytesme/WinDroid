@@ -305,11 +305,11 @@ class SettingsActivity : Activity() {
                 addView(refreshValue, look.full(4))
                 addView(look.button(R.string.refresh_rate_change) { showRefreshRatePicker() }, look.own(10))
                 toggle(R.string.show_fps, R.string.show_fps_about, session.windows.showFps) { session.windows.showFps = it }
-                if (supportsHdr10(display)) {
-                    toggle(R.string.hdr_display, R.string.hdr_display_about, session.windows.hdr) { session.windows.hdr = it }
-                }
             }
             addView(graphics)
+            if (supportsHdr10(this@SettingsActivity, display)) {
+                toggle(R.string.hdr_display, R.string.hdr_display_about, session.windows.hdr) { session.windows.hdr = it }
+            }
             heading(R.string.settings_performance)
             toggle(R.string.aot_auto_compile, R.string.aot_auto_compile_about, session.windows.autoCompileAot) { session.windows.autoCompileAot = it }
             addView(look.text().apply { setText(R.string.aot_precompile) }, look.full(16))

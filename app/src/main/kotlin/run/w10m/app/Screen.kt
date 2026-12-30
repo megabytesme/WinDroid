@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
@@ -20,9 +22,28 @@ import kotlin.math.roundToInt
 
 /** Whether the display advertises HDR10 support. */
 @Suppress("DEPRECATION")
-internal fun supportsHdr10(display: Display?): Boolean {
-    if (display == null || !display.isHdr) return false
-    return display.hdrCapabilities?.supportedHdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+internal fun supportsHdr10(context: Context, display: Display?): Boolean {
+    val d = display ?: context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+    if (d == null) {
+        Log.i("W10M.hdr", "supportsHdr10=false display=null")
+        return false
+    }
+    val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10
+    val capTypes = d.hdrCapabilities?.supportedHdrTypes
+    val modeTypes = if (Build.VERSION.SDK_INT >= 34) d.mode?.supportedHdrTypes else null
+    val anyModeHdr10 = if (Build.VERSION.SDK_INT >= 34) {
+        d.supportedModes.any { it.supportedHdrTypes.contains(hdr10) }
+    } else {
+        false
+    }
+    val supported = (modeTypes?.contains(hdr10) == true) ||
+        (capTypes?.contains(hdr10) == true) ||
+        anyModeHdr10
+    Log.i(
+        "W10M.hdr",
+        "supportsHdr10=$supported src=${if (display != null) "activity" else "dm"} isHdr=${d.isHdr} modeTypes=${modeTypes?.contentToString()} capTypes=${capTypes?.contentToString()} anyModeHdr10=$anyModeHdr10",
+    )
+    return supported
 }
 
 /** Shows the kernel's screen and gives it the touches. */
