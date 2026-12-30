@@ -41,6 +41,12 @@ u8* frame_mapping() {
     return at;
 }
 u32* frame_buffer() { return reinterpret_cast<u32*>(frame_mapping() + kFrameHeader); }
+u32* hdr_shadow_buffer() {
+    // Upper portion of kFrameFd (offset 32 MiB, ~24 MiB room): stores the latest raw R10G10B10A2 PQ frame.
+    // Only dwm.exe's flip() writes to frame_buffer(), eliminating cross-process flicker and tearing.
+    return reinterpret_cast<u32*>(frame_mapping() + (32u << 20));
+}
+bool hdr_shadow_fits(i32 w, i32 h) { return w > 0 && h > 0 && u64(w) * u64(h) * 4 <= (24u << 20); }
 std::atomic<u32>& frame_format() { return *reinterpret_cast<std::atomic<u32>*>(frame_mapping() + 24); }
 std::atomic<u64>& last_hdr_direct_100ns() { return *reinterpret_cast<std::atomic<u64>*>(frame_mapping() + 32); }
 
@@ -222,35 +228,44 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
         return false;
     }
     const u64 now = interrupt_time_100ns();
-    // While an HDR10 swap chain is actively presenting directly (cross-process in shared FrameHeader),
-    // preserve raw 10-bit PQ pixels wherever dwmcore's BGRA8 frame matches the HDR pixel's sRGB estimate,
-    // and composite ANY differing SDR pixel (navbar, flyout, toast, Action Center, Start menu, etc.) in 203-nit PQ.
-    if (g_config.hdr && format == kFrameFormatBgra8) {
+    // Single-writer compositor: while an HDR10 swap chain is actively updating hdr_shadow_buffer(),
+    // dwm.exe is the ONLY writer to frame_buffer(). It keeps raw 10-bit PQ pixels wherever dwmcore's
+    // BGRA8 output matches the HDR pixel's sRGB estimate, and composites any differing SDR element
+    // (navbar, flyout, toast, Action Center, Start menu, overlapping windows) in 203-nit PQ.
+    if (g_config.hdr && format == kFrameFormatBgra8 && hdr_shadow_fits(w, h)) {
         const u64 last = last_hdr_direct_100ns().load(std::memory_order_acquire);
         if (last && now >= last && (now - last) < 10'000'000) {
+            const bool fmt_changed = frame_format().exchange(kFrameFormatRgb10A2Pq, std::memory_order_release) != kFrameFormatRgb10A2Pq;
+            if (fmt_changed) {
+                PN_INFO("[display] scanout format changed to 1 (R10G10B10A2 BT.2020 PQ, single-writer HDR+SDR)");
+            }
+            const u32* shadow = hdr_shadow_buffer();
             u32* to = frame_buffer();
             Rect all;
-            for (Rect r : parts) {
+            const std::vector<Rect> full_rect{{0, 0, w, h}};
+            for (Rect r : (fmt_changed ? full_rect : parts)) {
                 r = intersect(r, Rect{0, 0, w, h});
                 if (r.empty()) continue;
+                all = unite(all, r);
                 for (i32 y = r.top; y < r.bottom; ++y) {
                     const u32* in = reinterpret_cast<const u32*>(pixels + u64(y) * pitch);
+                    const u32* hp_row = shadow + size_t(y) * size_t(w);
                     u32* out = to + size_t(y) * size_t(w);
                     for (i32 x = r.left; x < r.right; ++x) {
                         const u32 dwm = in[x];
-                        const u32 dr = rgba ? (dwm & 0xFF) : (dwm >> 16 & 0xFF);
-                        const u32 dg = dwm >> 8 & 0xFF;
-                        const u32 db = rgba ? (dwm >> 16 & 0xFF) : (dwm & 0xFF);
-                        const u32 hp = out[x];
+                        const int dr = int(rgba ? (dwm & 0xFF) : (dwm >> 16 & 0xFF));
+                        const int dg = int(dwm >> 8 & 0xFF);
+                        const int db = int(rgba ? (dwm >> 16 & 0xFF) : (dwm & 0xFF));
+                        const u32 hp = hp_row[x];
                         const int er = pq10_to_srgb8_est(hp & 1023u);
                         const int eg = pq10_to_srgb8_est((hp >> 10) & 1023u);
                         const int eb = pq10_to_srgb8_est((hp >> 20) & 1023u);
-                        // Keep the raw 10-bit PQ pixel if dwmcore's tone-mapped SDR matches it within tolerance;
-                        // otherwise dwmcore drew an SDR overlay/chrome element on top — show it in 203-nit PQ.
-                        constexpr int kTol = 40;
-                        if (std::abs(int(dr) - er) > kTol || std::abs(int(dg) - eg) > kTol || std::abs(int(db) - eb) > kTol) {
+                        const bool both_bright = std::max({dr, dg, db}) >= 220 && std::max({er, eg, eb}) >= 220;
+                        constexpr int kTol = 56;
+                        if (both_bright || (std::abs(dr - er) <= kTol && std::abs(dg - eg) <= kTol && std::abs(db - eb) <= kTol)) {
+                            out[x] = hp;
+                        } else {
                             out[x] = srgb_to_rgb10a2_pq(dwm, rgba);
-                            all = unite(all, Rect{x, y, x + 1, y + 1});
                         }
                     }
                 }
@@ -311,15 +326,15 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
 void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
     if (!pixels || w <= 0 || h <= 0 || pitch < u32(w) * 4) return;
     const i32 sw = screen_w(), sh = screen_h();
-    if (sw <= 0 || sh <= 0) return;
-    u32* to = frame_buffer();
+    if (!hdr_shadow_fits(sw, sh)) return;
+    u32* shadow = hdr_shadow_buffer();
     if (w == sw && h == sh && pitch == u32(sw) * 4) {
-        std::memcpy(to, pixels, size_t(sh) * pitch);
+        std::memcpy(shadow, pixels, size_t(sh) * pitch);
     } else {
         for (i32 y = 0; y < sh; ++y) {
             const i32 sy = static_cast<i32>(static_cast<i64>(y) * h / sh);
             const u32* in = reinterpret_cast<const u32*>(pixels + u64(sy) * pitch);
-            u32* out = to + size_t(y) * size_t(sw);
+            u32* out = shadow + size_t(y) * size_t(sw);
             for (i32 x = 0; x < sw; ++x) {
                 const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / sw);
                 out[x] = in[sx];
@@ -327,15 +342,6 @@ void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
         }
     }
     last_hdr_direct_100ns().store(interrupt_time_100ns(), std::memory_order_release);
-    if (frame_format().exchange(kFrameFormatRgb10A2Pq, std::memory_order_release) != kFrameFormatRgb10A2Pq) {
-        PN_INFO("[display] direct HDR10 scanout active (%dx%d -> %dx%d R10G10B10A2 BT.2020 PQ)", w, h, sw, sh);
-    }
-    {
-        UserGuard g;
-        display().dirty = unite(display().dirty, Rect{0, 0, sw, sh});
-        ++display().flips;
-    }
-    display().ev.notify_all();
 }
 
 // D3DKMT_DEVICEPRESENT_STATE_DWM {source, present count@8, its refresh@0xC, its time@0x10, last refresh@0x18, its time@0x20,
