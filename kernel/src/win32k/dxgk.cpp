@@ -413,6 +413,12 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
         constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};    // red, green, blue, white: {x, y} / 1024
         constexpr u32 kBt2020[] = {725, 299, 174, 816, 134, 47, 320, 337};  // red, green, blue, white: {x, y} / 1024
         std::memcpy(gp<void>(p + 0x7C0), g_config.hdr ? kBt2020 : kSrgb, sizeof kSrgb);
+        if (g_config.hdr) {
+            // 1/10000 nit units when flags (p + 0x7EC) bit 10 is clear (verified in W10M 15254 dxgi.dll at 0x18003b798).
+            *gp<u32>(p + 0x7E0) = 500;       // MinLuminance: 0.05 nits
+            *gp<u32>(p + 0x7E4) = 15000000;  // MaxLuminance: 1500 nits
+            *gp<u32>(p + 0x7E8) = 10000000;  // MaxFullFrameLuminance: 1000 nits
+        }
         return st::SUCCESS;
     }
     case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws
