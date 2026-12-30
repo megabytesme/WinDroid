@@ -75,6 +75,8 @@ struct FrameHeader {
     u32 magic, width, height, stride;
     std::atomic<u64> frames;
     std::atomic<u32> format;
+    u32 pad;
+    std::atomic<u64> last_hdr_direct_100ns;
 };
 
 u8* g_frame = nullptr;  // the screen's

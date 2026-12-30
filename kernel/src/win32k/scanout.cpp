@@ -41,7 +41,7 @@ u8* frame_mapping() {
 }
 u32* frame_buffer() { return reinterpret_cast<u32*>(frame_mapping() + kFrameHeader); }
 std::atomic<u32>& frame_format() { return *reinterpret_cast<std::atomic<u32>*>(frame_mapping() + 24); }
-std::atomic<u64> g_last_hdr_direct_100ns{0};
+std::atomic<u64>& last_hdr_direct_100ns() { return *reinterpret_cast<std::atomic<u64>*>(frame_mapping() + 32); }
 
 // The refreshes of the display are counted by the performance counter: so many a second as g_config.refresh_rate says,
 // number n at time_of(n). (The products have room for 244 years at 240 Hz.)
@@ -161,10 +161,11 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
         return false;
     }
     const u64 now = interrupt_time_100ns();
-    // While an HDR10 swap chain is actively presenting directly, avoid overwriting it with dwmcore's SDR-tonemapped BGRA8 frame.
+    // While an HDR10 swap chain is actively presenting directly (cross-process in shared FrameHeader),
+    // avoid overwriting it with dwmcore's SDR-tonemapped BGRA8 frame or partial navbar rects.
     if (g_config.hdr && format == kFrameFormatBgra8) {
-        const u64 last = g_last_hdr_direct_100ns.load(std::memory_order_relaxed);
-        if (last && now >= last && (now - last) < 5'000'000) {
+        const u64 last = last_hdr_direct_100ns().load(std::memory_order_acquire);
+        if (last && now >= last && (now - last) < 10'000'000) {
             auto& c = display_clock();
             std::lock_guard lk(c.mu);
             c.go_on(refresh_at(now));
@@ -173,13 +174,15 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
         }
     }
     const bool packed_direct = !rgba || format == kFrameFormatRgb10A2Pq;
-    if (frame_format().exchange(format, std::memory_order_release) != format) {
+    const bool fmt_changed = frame_format().exchange(format, std::memory_order_release) != format;
+    if (fmt_changed) {
         PN_INFO("[display] scanout format changed to %u (%s)", format, format == kFrameFormatRgb10A2Pq ? "R10G10B10A2 BT.2020 PQ" : "BGRA8");
     }
     u32* to = frame_buffer();
     u64 started = flip_stats().on ? interrupt_time_100ns() : 0, changed = 0;
     Rect all;
-    for (Rect r : parts) {
+    const std::vector<Rect> full_rect{{0, 0, w, h}};
+    for (Rect r : (fmt_changed ? full_rect : parts)) {
         r = intersect(r, Rect{0, 0, w, h});
         if (r.empty()) continue;
         all = unite(all, r);
@@ -228,10 +231,10 @@ void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
             }
         }
     }
+    last_hdr_direct_100ns().store(interrupt_time_100ns(), std::memory_order_release);
     if (frame_format().exchange(kFrameFormatRgb10A2Pq, std::memory_order_release) != kFrameFormatRgb10A2Pq) {
         PN_INFO("[display] direct HDR10 scanout active (%dx%d -> %dx%d R10G10B10A2 BT.2020 PQ)", w, h, sw, sh);
     }
-    g_last_hdr_direct_100ns.store(interrupt_time_100ns(), std::memory_order_relaxed);
     {
         UserGuard g;
         display().dirty = Rect{0, 0, sw, sh};
