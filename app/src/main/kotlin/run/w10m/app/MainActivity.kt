@@ -378,6 +378,7 @@ class MainActivity : Activity() {
         Look.dress(this, light = look.colors.light && s != Session.State.Starting)
         // Windows has the whole screen; the time and the battery stay to be seen for who waits for a download.
         window.insetsController?.apply { if (windows) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars()) }
+        applyDisplayColorMode()
         placeMenu()
         updateFpsHud()
         if (s is Session.State.Unpacking) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

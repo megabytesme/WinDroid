@@ -352,6 +352,7 @@ class Session private constructor(private val context: Context) : Link.Listener 
         val socket = "w10m.${android.os.Process.myPid()}.${System.nanoTime()}"
         val useHdr = windows.hdr && supportsHdr10(context, null)
         hdrActive = useHdr
+        become(State.Starting)
         val p = try {
             windows.startKernel(socket, WIDTH, HEIGHT, targetRefreshRate(), useHdr)
         } catch (e: java.io.IOException) {
