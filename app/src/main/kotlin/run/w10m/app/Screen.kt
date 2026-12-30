@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
+import android.view.Display
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -16,6 +17,13 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+
+/** Whether the display advertises HDR10 support. */
+@Suppress("DEPRECATION")
+internal fun supportsHdr10(display: Display?): Boolean {
+    if (display == null || !display.isHdr) return false
+    return display.hdrCapabilities?.supportedHdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+}
 
 /** Shows the kernel's screen and gives it the touches. */
 class Screen(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
@@ -28,6 +36,8 @@ class Screen(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     /** The surface as `Native` knows it, 0 without one. Owned by `handler` thread for EGL thread affinity. */
     private var window = 0L
     @Volatile private var frame: Frame? = null
+    @Volatile private var hdrRequested = false
+    @Volatile private var currentSurface: Surface? = null
     /** What has changed since it was drawn last; empty: nothing, and nobody is about to draw. Its own lock. */
     private val changed = Rect()
     private val stats = Stats()
@@ -38,6 +48,20 @@ class Screen(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         holder.setFormat(PixelFormat.RGBX_8888)
         holder.addCallback(this)
         isFocusable = true
+    }
+
+    /** Switches between opt-in 10-bit BT.2020 PQ HDR output and 8-bit SDR output. */
+    fun setHdr(enabled: Boolean) {
+        if (hdrRequested == enabled) return
+        hdrRequested = enabled
+        holder.setFormat(if (enabled) PixelFormat.RGBA_1010102 else PixelFormat.RGBX_8888)
+        val surface = currentSurface ?: return
+        if (!surface.isValid) return
+        handler.post {
+            if (window != 0L) Native.close(window)
+            window = Native.open(surface, enabled)
+            frame?.let(::show)
+        }
     }
 
     /** The frame is new, or this part of it has changed. From any thread; changes that come faster than the display are drawn once. */
@@ -68,21 +92,25 @@ class Screen(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     override fun surfaceCreated(h: SurfaceHolder) {
         val surface = h.surface
+        currentSurface = surface
+        val hdr = hdrRequested
         val done = CountDownLatch(1)
         handler.post {
             if (window != 0L) Native.close(window)
-            window = Native.open(surface)
+            window = Native.open(surface, hdr)
             done.countDown()
         }
         done.await(2, TimeUnit.SECONDS)
     }
 
     override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+        currentSurface = h.surface
         onSeen(true)
         frame?.let(::show)
     }
 
     override fun surfaceDestroyed(h: SurfaceHolder) {
+        currentSurface = null
         val done = CountDownLatch(1)
         handler.post {
             if (window != 0L) Native.close(window)
@@ -124,8 +152,8 @@ internal object Native {
         System.loadLibrary("w10mscreen")
     }
 
-    /** 0 if the surface is gone. */
-    @JvmStatic external fun open(surface: Surface): Long
+    /** 0 if the surface is gone. Falls back to 8-bit SDR if [hdr] is unavailable. */
+    @JvmStatic external fun open(surface: Surface, hdr: Boolean): Long
 
     @JvmStatic external fun close(window: Long)
 

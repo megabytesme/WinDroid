@@ -61,6 +61,8 @@
     <string name="refresh_rate_hz">%1$d Hz</string>
     <string name="show_fps">显示实时 FPS 浮窗</string>
     <string name="show_fps_about">在屏幕左上角显示实时帧率</string>
+    <string name="hdr_display">HDR 显示（实验性）</string>
+    <string name="hdr_display_about">在支持 HDR10 的屏幕上使用 10 位 BT.2020 PQ 输出；不支持时自动回退到 8 位 SDR</string>
     <string name="settings_performance">性能</string>
     <string name="aot_auto_compile">自动编译新增或变更的 32 位库和应用</string>
     <string name="aot_auto_compile_about">让 32 位应用启动更快。首次需要几分钟和最多 15 GB 存储空间</string>

@@ -10,6 +10,17 @@
 /// 128-row bands avoids the shift for both full-frame and large partial updates.
 pub const UPLOAD_BAND_ROWS: i32 = 128;
 
+/// Checks whether an EGL extension list contains the exact space-delimited token `ext`.
+pub fn has_egl_extension(extensions: &str, ext: &str) -> bool {
+    extensions.split_whitespace().any(|e| e == ext)
+}
+
+/// Returns whether both extensions required for BT.2020 PQ EGL surfaces are advertised.
+pub fn supports_bt2020_pq_extensions(extensions: &str) -> bool {
+    has_egl_extension(extensions, "EGL_KHR_gl_colorspace")
+        && has_egl_extension(extensions, "EGL_EXT_gl_colorspace_bt2020_pq")
+}
+
 /// Splits the vertical row range `[top, bottom)` into `(y, rows)` bands of at most `max_rows`.
 pub fn upload_bands(top: i32, bottom: i32, max_rows: i32) -> impl Iterator<Item = (i32, i32)> {
     let step = max_rows.max(1);
@@ -54,8 +65,8 @@ pub unsafe fn copy_row(mut from: *const u8, mut to: *mut u8, n: usize) {
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{copy_row, upload_bands, UPLOAD_BAND_ROWS};
-    use std::ffi::c_void;
+    use super::{copy_row, supports_bt2020_pq_extensions, upload_bands, UPLOAD_BAND_ROWS};
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr;
 
     #[repr(C)]
@@ -104,19 +115,24 @@ mod android {
     const EGL_RED_SIZE: EGLint = 0x3024;
     const EGL_GREEN_SIZE: EGLint = 0x3023;
     const EGL_BLUE_SIZE: EGLint = 0x3022;
+    const EGL_ALPHA_SIZE: EGLint = 0x3021;
     const EGL_SURFACE_TYPE: EGLint = 0x3033;
     const EGL_WINDOW_BIT: EGLint = 0x0004;
     const EGL_RENDERABLE_TYPE: EGLint = 0x3040;
     const EGL_OPENGL_ES3_BIT: EGLint = 0x0040;
     const EGL_NONE: EGLint = 0x3038;
     const EGL_CONTEXT_CLIENT_VERSION: EGLint = 0x3098;
+    const EGL_EXTENSIONS: EGLint = 0x3055;
     const EGL_WIDTH: EGLint = 0x3057;
     const EGL_HEIGHT: EGLint = 0x3056;
+    const EGL_GL_COLORSPACE_KHR: EGLint = 0x309D;
+    const EGL_GL_COLORSPACE_BT2020_PQ_EXT: EGLint = 0x3340;
 
     #[link(name = "EGL")]
     extern "C" {
         fn eglGetDisplay(display_id: *mut c_void) -> EGLDisplay;
         fn eglInitialize(dpy: EGLDisplay, major: *mut EGLint, minor: *mut EGLint) -> EGLBoolean;
+        fn eglQueryString(dpy: EGLDisplay, name: EGLint) -> *const c_char;
         fn eglChooseConfig(dpy: EGLDisplay, attrib_list: *const EGLint, configs: *mut EGLConfig, config_size: EGLint, num_config: *mut EGLint) -> EGLBoolean;
         fn eglCreateWindowSurface(dpy: EGLDisplay, config: EGLConfig, win: *mut c_void, attrib_list: *const EGLint) -> EGLSurface;
         fn eglCreateContext(dpy: EGLDisplay, config: EGLConfig, share_context: EGLContext, attrib_list: *const EGLint) -> EGLContext;
@@ -198,6 +214,36 @@ void main() {\n\
     o_color = vec4(c.b, c.g, c.r, 1.0);\n\
 }\n\0";
 
+    // Maps the kernel's sRGB BT.709 BGRA8 frame into BT.2020 ST 2084 PQ (SDR reference white = 203 nits).
+    const FRAG_SRC_HDR_PQ: &[u8] = b"#version 300 es\n\
+precision highp float;\n\
+in vec2 v_uv;\n\
+uniform sampler2D u_tex;\n\
+out vec4 o_color;\n\
+vec3 srgb_to_linear(vec3 v) {\n\
+    vec3 lo = v / 12.92;\n\
+    vec3 hi = pow((v + 0.055) / 1.055, vec3(2.4));\n\
+    return mix(lo, hi, step(vec3(0.04045), v));\n\
+}\n\
+void main() {\n\
+    vec4 c = texture(u_tex, v_uv);\n\
+    vec3 lin709 = srgb_to_linear(vec3(c.b, c.g, c.r));\n\
+    const mat3 k709To2020 = mat3(\n\
+        0.6274040, 0.0690970, 0.0163916,\n\
+        0.3292820, 0.9195400, 0.0880132,\n\
+        0.0433136, 0.0113612, 0.8955950\n\
+    );\n\
+    vec3 scaled = clamp(k709To2020 * lin709 * 0.0203, 0.0, 1.0);\n\
+    const float m1 = 2610.0 / 16384.0;\n\
+    const float m2 = 2523.0 / 4096.0 * 128.0;\n\
+    const float c1 = 3424.0 / 4096.0;\n\
+    const float c2 = 2413.0 / 4096.0 * 32.0;\n\
+    const float c3 = 2392.0 / 4096.0 * 32.0;\n\
+    vec3 p = pow(scaled, vec3(m1));\n\
+    vec3 pq = pow((c1 + c2 * p) / (1.0 + c3 * p), vec3(m2));\n\
+    o_color = vec4(pq, 1.0);\n\
+}\n\0";
+
     struct GlState {
         dpy: EGLDisplay,
         surf: EGLSurface,
@@ -226,13 +272,17 @@ void main() {\n\
             Some(s)
         }
 
-        unsafe fn new(anw: *mut c_void) -> Option<Self> {
-            let dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-            if dpy == EGL_NO_DISPLAY { return None; }
-            let mut maj = 0;
-            let mut min = 0;
-            if eglInitialize(dpy, &mut maj, &mut min) == EGL_FALSE { return None; }
-            let cfg_attrs = [
+        unsafe fn try_init(dpy: EGLDisplay, anw: *mut c_void, hdr: bool) -> Option<Self> {
+            let cfg_attrs_hdr = [
+                EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                EGL_RED_SIZE, 10,
+                EGL_GREEN_SIZE, 10,
+                EGL_BLUE_SIZE, 10,
+                EGL_ALPHA_SIZE, 2,
+                EGL_NONE,
+            ];
+            let cfg_attrs_sdr = [
                 EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
                 EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                 EGL_RED_SIZE, 8,
@@ -240,12 +290,18 @@ void main() {\n\
                 EGL_BLUE_SIZE, 8,
                 EGL_NONE,
             ];
+            let cfg_attrs = if hdr { cfg_attrs_hdr.as_ptr() } else { cfg_attrs_sdr.as_ptr() };
             let mut cfg: EGLConfig = ptr::null_mut();
             let mut n = 0;
-            if eglChooseConfig(dpy, cfg_attrs.as_ptr(), &mut cfg, 1, &mut n) == EGL_FALSE || n == 0 {
+            if eglChooseConfig(dpy, cfg_attrs, &mut cfg, 1, &mut n) == EGL_FALSE || n == 0 {
                 return None;
             }
-            let surf = eglCreateWindowSurface(dpy, cfg, anw, ptr::null());
+            let surf_attrs_hdr = [
+                EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT,
+                EGL_NONE,
+            ];
+            let surf_attrs = if hdr { surf_attrs_hdr.as_ptr() } else { ptr::null() };
+            let surf = eglCreateWindowSurface(dpy, cfg, anw, surf_attrs);
             if surf == EGL_NO_SURFACE { return None; }
             let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
             let ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
@@ -265,7 +321,8 @@ void main() {\n\
                 Some(v) => v,
                 None => { Self::teardown_egl(dpy, surf, ctx); return None; }
             };
-            let fs = match Self::compile(GL_FRAGMENT_SHADER, FRAG_SRC) {
+            let frag_src = if hdr { FRAG_SRC_HDR_PQ } else { FRAG_SRC };
+            let fs = match Self::compile(GL_FRAGMENT_SHADER, frag_src) {
                 Some(f) => f,
                 None => { glDeleteShader(vs); Self::teardown_egl(dpy, surf, ctx); return None; }
             };
@@ -295,6 +352,24 @@ void main() {\n\
             glUseProgram(prog);
             glBindVertexArray(vao);
             Some(Self { dpy, surf, ctx, prog, vao, tex, tex_w: 0, tex_h: 0 })
+        }
+
+        unsafe fn new(anw: *mut c_void, request_hdr: bool) -> Option<Self> {
+            let dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            if dpy == EGL_NO_DISPLAY { return None; }
+            let mut maj = 0;
+            let mut min = 0;
+            if eglInitialize(dpy, &mut maj, &mut min) == EGL_FALSE { return None; }
+            if request_hdr {
+                let raw = eglQueryString(dpy, EGL_EXTENSIONS);
+                let exts = if raw.is_null() { "" } else { CStr::from_ptr(raw).to_str().unwrap_or("") };
+                if supports_bt2020_pq_extensions(exts) {
+                    if let Some(gl) = Self::try_init(dpy, anw, true) {
+                        return Some(gl);
+                    }
+                }
+            }
+            Self::try_init(dpy, anw, false)
         }
 
         unsafe fn teardown_egl(dpy: EGLDisplay, surf: EGLSurface, ctx: EGLContext) {
@@ -376,17 +451,18 @@ void main() {\n\
 
     struct WindowState {
         anw: *mut c_void,
+        hdr: bool,
         gl: Option<GlState>,
         gl_tried: bool,
         cpu_geom_set: bool,
     }
 
-    /// `Native.open(Surface): Long`, 0 if it is gone.
+    /// `Native.open(Surface, hdr): Long`, 0 if it is gone.
     #[no_mangle]
-    unsafe extern "system" fn Java_run_w10m_app_Native_open(env: Env, _: *mut c_void, surface: *mut c_void) -> i64 {
+    unsafe extern "system" fn Java_run_w10m_app_Native_open(env: Env, _: *mut c_void, surface: *mut c_void, hdr: u8) -> i64 {
         let anw = ANativeWindow_fromSurface(env, surface);
         if anw.is_null() { return 0; }
-        Box::into_raw(Box::new(WindowState { anw, gl: None, gl_tried: false, cpu_geom_set: false })) as i64
+        Box::into_raw(Box::new(WindowState { anw, hdr: hdr != 0, gl: None, gl_tried: false, cpu_geom_set: false })) as i64
     }
 
     #[no_mangle]
@@ -412,7 +488,7 @@ void main() {\n\
 
         if !state.gl_tried {
             state.gl_tried = true;
-            state.gl = GlState::new(state.anw);
+            state.gl = GlState::new(state.anw, state.hdr);
         }
         if let Some(gl) = state.gl.as_mut() {
             let took = gl.draw(from, stride, width, height, left, top, right, bottom);
@@ -451,7 +527,18 @@ void main() {\n\
 
 #[cfg(test)]
 mod tests {
-    use super::{upload_bands, UPLOAD_BAND_ROWS};
+    use super::{has_egl_extension, supports_bt2020_pq_extensions, upload_bands, UPLOAD_BAND_ROWS};
+
+    #[test]
+    fn egl_extension_check_is_token_exact() {
+        let exts = "EGL_KHR_gl_colorspace EGL_EXT_gl_colorspace_bt2020_pq EGL_KHR_image";
+        assert!(has_egl_extension(exts, "EGL_KHR_gl_colorspace"));
+        assert!(!has_egl_extension(exts, "EGL_KHR_gl"));
+        assert!(supports_bt2020_pq_extensions(exts));
+        assert!(!supports_bt2020_pq_extensions("EGL_KHR_gl_colorspace"));
+        assert!(!supports_bt2020_pq_extensions("EGL_EXT_gl_colorspace_bt2020_pq"));
+        assert!(!supports_bt2020_pq_extensions(""));
+    }
 
     #[test]
     fn upload_bands_covers_exact_rows() {

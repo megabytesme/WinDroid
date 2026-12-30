@@ -62,6 +62,8 @@
     <string name="refresh_rate_hz">%1$d Hz</string>
     <string name="show_fps">Show live FPS overlay</string>
     <string name="show_fps_about">Displays live frame rate in the top-left corner</string>
+    <string name="hdr_display">HDR display (experimental)</string>
+    <string name="hdr_display_about">Use 10-bit BT.2020 PQ output on HDR10 displays; falls back to 8-bit SDR if unavailable</string>
     <string name="settings_performance">Performance</string>
     <string name="aot_auto_compile">Auto-compile new or changed 32-bit libraries &amp; apps</string>
     <string name="aot_auto_compile_about">32-bit apps start faster. The first time takes several minutes and up to 15 GB of storage</string>

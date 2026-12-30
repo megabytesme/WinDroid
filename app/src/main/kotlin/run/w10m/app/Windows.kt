@@ -75,6 +75,11 @@ class Windows(private val context: Context) {
         get() = choices.getBoolean("show_fps", false)
         set(on) = choices.edit().putBoolean("show_fps", on).apply()
 
+    /** Whether to enable opt-in 10-bit BT.2020 PQ HDR output on HDR10-capable displays. */
+    var hdr: Boolean
+        get() = choices.getBoolean("hdr", false)
+        set(on) = choices.edit().putBoolean("hdr", on).apply()
+
     /** Whether to pass `-v` verbose logging to the kernel (off by default to reduce I/O overhead). */
     var verboseLog: Boolean
         get() = choices.getBoolean("verbose_log", false)
