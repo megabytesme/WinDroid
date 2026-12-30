@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
@@ -42,6 +43,66 @@ u8* frame_mapping() {
 u32* frame_buffer() { return reinterpret_cast<u32*>(frame_mapping() + kFrameHeader); }
 std::atomic<u32>& frame_format() { return *reinterpret_cast<std::atomic<u32>*>(frame_mapping() + 24); }
 std::atomic<u64>& last_hdr_direct_100ns() { return *reinterpret_cast<std::atomic<u64>*>(frame_mapping() + 32); }
+
+// Returns approximate 8-bit sRGB [0,255] produced by dwmcore's PQ->sRGB tone-mapper for a 10-bit PQ code [0,1023].
+// Uses a 1024-entry LUT referencing 203-nit SDR white so any SDR overlay/navbar/flyout that differs from the
+// underlying HDR app pixel is detected and composited on top in 203-nit PQ.
+u8 pq10_to_srgb8_est(u32 pq10) {
+    static u8 lut[1024];
+    static bool init = false;
+    if (!init) {
+        constexpr float m1 = 2610.0f / 16384.0f;
+        constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
+        constexpr float c1 = 3424.0f / 4096.0f;
+        constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
+        constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
+        for (int i = 0; i < 1024; ++i) {
+            const float e = std::pow(i / 1023.0f, 1.0f / m2);
+            const float num = std::max(0.0f, e - c1);
+            const float den = c2 - c3 * e;
+            const float y = den > 0.0f ? std::pow(num / den, 1.0f / m1) : 1.0f;  // [0, 1] of 10000 nits
+            const float lin = std::clamp(y / 0.0203f, 0.0f, 1.0f);               // relative to 203-nit SDR white
+            const float srgb = lin <= 0.0031308f ? 12.92f * lin : 1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f;
+            lut[i] = static_cast<u8>(std::clamp(srgb, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+        init = true;
+    }
+    return lut[pq10 & 1023u];
+}
+
+u32 pq_encode_10(float linear_2020) {
+    const float y = std::clamp(linear_2020 * 0.0203f, 0.0f, 1.0f);  // 203 nits SDR reference white / 10000 nits
+    if (y <= 0.0f) return 0;
+    constexpr float m1 = 2610.0f / 16384.0f;
+    constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
+    constexpr float c1 = 3424.0f / 4096.0f;
+    constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
+    constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
+    const float p = std::pow(y, m1);
+    const float pq = std::pow((c1 + c2 * p) / (1.0f + c3 * p), m2);
+    return static_cast<u32>(std::clamp(pq, 0.0f, 1.0f) * 1023.0f + 0.5f);
+}
+
+u32 srgb_to_rgb10a2_pq(u32 p, bool rgba) {
+    static float lut[256];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 256; ++i) {
+            const float v = i / 255.0f;
+            lut[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+        }
+        init = true;
+    }
+    const u32 r8 = rgba ? (p & 0xFF) : (p >> 16 & 0xFF);
+    const u32 g8 = p >> 8 & 0xFF;
+    const u32 b8 = rgba ? (p >> 16 & 0xFF) : (p & 0xFF);
+    const float r = lut[r8], g = lut[g8], b = lut[b8];
+    if (r == 0.0f && g == 0.0f && b == 0.0f) return 3u << 30;
+    const float r2 = 0.6274040f * r + 0.3292820f * g + 0.0433136f * b;
+    const float g2 = 0.0690970f * r + 0.9195400f * g + 0.0113612f * b;
+    const float b2 = 0.0163916f * r + 0.0880132f * g + 0.8955950f * b;
+    return (3u << 30) | (pq_encode_10(b2) << 20) | (pq_encode_10(g2) << 10) | pq_encode_10(r2);
+}
 
 // The refreshes of the display are counted by the performance counter: so many a second as g_config.refresh_rate says,
 // number n at time_of(n). (The products have room for 244 years at 240 Hz.)
@@ -162,10 +223,44 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
     }
     const u64 now = interrupt_time_100ns();
     // While an HDR10 swap chain is actively presenting directly (cross-process in shared FrameHeader),
-    // avoid overwriting it with dwmcore's SDR-tonemapped BGRA8 frame or partial navbar rects.
+    // preserve raw 10-bit PQ pixels wherever dwmcore's BGRA8 frame matches the HDR pixel's sRGB estimate,
+    // and composite ANY differing SDR pixel (navbar, flyout, toast, Action Center, Start menu, etc.) in 203-nit PQ.
     if (g_config.hdr && format == kFrameFormatBgra8) {
         const u64 last = last_hdr_direct_100ns().load(std::memory_order_acquire);
         if (last && now >= last && (now - last) < 10'000'000) {
+            u32* to = frame_buffer();
+            Rect all;
+            for (Rect r : parts) {
+                r = intersect(r, Rect{0, 0, w, h});
+                if (r.empty()) continue;
+                for (i32 y = r.top; y < r.bottom; ++y) {
+                    const u32* in = reinterpret_cast<const u32*>(pixels + u64(y) * pitch);
+                    u32* out = to + size_t(y) * size_t(w);
+                    for (i32 x = r.left; x < r.right; ++x) {
+                        const u32 dwm = in[x];
+                        const u32 dr = rgba ? (dwm & 0xFF) : (dwm >> 16 & 0xFF);
+                        const u32 dg = dwm >> 8 & 0xFF;
+                        const u32 db = rgba ? (dwm >> 16 & 0xFF) : (dwm & 0xFF);
+                        const u32 hp = out[x];
+                        const int er = pq10_to_srgb8_est(hp & 1023u);
+                        const int eg = pq10_to_srgb8_est((hp >> 10) & 1023u);
+                        const int eb = pq10_to_srgb8_est((hp >> 20) & 1023u);
+                        // Keep the raw 10-bit PQ pixel if dwmcore's tone-mapped SDR matches it within tolerance;
+                        // otherwise dwmcore drew an SDR overlay/chrome element on top — show it in 203-nit PQ.
+                        constexpr int kTol = 40;
+                        if (std::abs(int(dr) - er) > kTol || std::abs(int(dg) - eg) > kTol || std::abs(int(db) - eb) > kTol) {
+                            out[x] = srgb_to_rgb10a2_pq(dwm, rgba);
+                            all = unite(all, Rect{x, y, x + 1, y + 1});
+                        }
+                    }
+                }
+            }
+            if (!all.empty()) {
+                UserGuard g;
+                display().dirty = unite(display().dirty, all);
+                ++display().flips;
+            }
+            display().ev.notify_all();
             auto& c = display_clock();
             std::lock_guard lk(c.mu);
             c.go_on(refresh_at(now));
@@ -237,7 +332,7 @@ void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
     }
     {
         UserGuard g;
-        display().dirty = Rect{0, 0, sw, sh};
+        display().dirty = unite(display().dirty, Rect{0, 0, sw, sh});
         ++display().flips;
     }
     display().ev.notify_all();
