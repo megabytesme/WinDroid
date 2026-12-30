@@ -77,16 +77,26 @@ u8 pq10_to_srgb8_est(u32 pq10) {
 }
 
 u32 pq_encode_10(float linear_2020) {
-    const float y = std::clamp(linear_2020 * 0.0203f, 0.0f, 1.0f);  // 203 nits SDR reference white / 10000 nits
-    if (y <= 0.0f) return 0;
-    constexpr float m1 = 2610.0f / 16384.0f;
-    constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
-    constexpr float c1 = 3424.0f / 4096.0f;
-    constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
-    constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
-    const float p = std::pow(y, m1);
-    const float pq = std::pow((c1 + c2 * p) / (1.0f + c3 * p), m2);
-    return static_cast<u32>(std::clamp(pq, 0.0f, 1.0f) * 1023.0f + 0.5f);
+    static u16 lut[4096];
+    static bool init = false;
+    if (!init) {
+        constexpr float m1 = 2610.0f / 16384.0f;
+        constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
+        constexpr float c1 = 3424.0f / 4096.0f;
+        constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
+        constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
+        lut[0] = 0;
+        for (int i = 1; i < 4096; ++i) {
+            const float y = (i / 4095.0f) * 0.0203f;  // 0..203 nits / 10000 nits
+            const float p = std::pow(y, m1);
+            const float pq = std::pow((c1 + c2 * p) / (1.0f + c3 * p), m2);
+            lut[i] = static_cast<u16>(std::clamp(pq, 0.0f, 1.0f) * 1023.0f + 0.5f);
+        }
+        init = true;
+    }
+    if (linear_2020 <= 0.0f) return 0;
+    const int idx = std::min(4095, static_cast<int>(linear_2020 * 4095.0f + 0.5f));
+    return lut[idx];
 }
 
 u32 srgb_to_rgb10a2_pq(u32 p, bool rgba) {
@@ -331,22 +341,15 @@ void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
     if (w == sw && h == sh && pitch == u32(sw) * 4) {
         std::memcpy(shadow, pixels, size_t(sh) * pitch);
     } else {
-        // Match dwmcore's CoreWindow placement: aspect-fit above the W10M navigation bar (~7.5% height).
-        const i32 avail_h = sh - (sh * 3 / 40);
-        i32 dst_w = static_cast<i32>(static_cast<i64>(avail_h) * w / h);
-        i32 dst_h = avail_h;
-        if (dst_w > sw) {
-            dst_w = sw;
-            dst_h = static_cast<i32>(static_cast<i64>(sw) * h / w);
-        }
-        const i32 dst_x = (sw - dst_w) / 2;
-        std::memset(shadow, 0, size_t(sw) * size_t(sh) * 4);
+        // Match dwmcore's CoreWindow placement: full width above the W10M navigation bar (~7.5% height).
+        const i32 dst_h = sh - (sh * 3 / 40);
+        std::memset(shadow + size_t(dst_h) * size_t(sw), 0, size_t(sh - dst_h) * size_t(sw) * 4);
         for (i32 y = 0; y < dst_h; ++y) {
             const i32 sy = static_cast<i32>(static_cast<i64>(y) * h / dst_h);
             const u32* in = reinterpret_cast<const u32*>(pixels + u64(sy) * pitch);
-            u32* out = shadow + size_t(y) * size_t(sw) + dst_x;
-            for (i32 x = 0; x < dst_w; ++x) {
-                const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / dst_w);
+            u32* out = shadow + size_t(y) * size_t(sw);
+            for (i32 x = 0; x < sw; ++x) {
+                const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / sw);
                 out[x] = in[sx];
             }
         }
