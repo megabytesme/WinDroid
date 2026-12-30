@@ -19,6 +19,8 @@ constexpr u32 kFrameFormatRgb10A2Pq = 1;
 // rgba: red comes first (BGRA8/RGBA8); format: kFrameFormat*; count: the program's number for it. False when it does not fit the screen.
 struct Rect;
 bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count, u32 format = kFrameFormatBgra8);
+// DirectFlip bypass for fullscreen R10G10B10A2 BT.2020 PQ swap chains when W10M dwmcore composes in BGRA8.
+void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h);
 void flip_statistics(u64 at);  // for D3DKMTGetDeviceState
 
 // Sets up the screen and the desktop's own picture (view.cpp), before anything runs.

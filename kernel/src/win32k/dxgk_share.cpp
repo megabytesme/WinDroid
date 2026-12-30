@@ -19,10 +19,12 @@
 #include <cstring>
 
 #include "../../driver/common/protocol.hpp"
+#include "../boot.hpp"
 #include "../dcomp/driver.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
 #include "dxgk.hpp"
+#include "host.hpp"
 #include "win32k.hpp"
 
 namespace pn::win32k {
@@ -422,6 +424,14 @@ NTSTATUS present_token(u64 p, const std::shared_ptr<Object>& ctx) {
     if (NTSTATUS s = dcomp::prepare_token(token); !nt_success(s)) {
         PN_TRACE("    a token of the model %u is refused: 0x%x", *gp<u32>(token), s);
         return s;
+    }
+    if (g_config.hdr) {
+        if (auto src = find(*gp<u32>(p + 0x14), Object::Allocation);
+            src && src->memory && (src->what.format == 23 || src->what.format == 24) &&
+            src->what.width >= 320 && src->what.height >= 240) {
+            wait_until_finished(ctx);
+            flip_hdr_direct(gp<u8>(src->memory), src->what.pitch, static_cast<i32>(src->what.width), static_cast<i32>(src->what.height));
+        }
     }
     w.token.resize(align_up(size, 8));
     *gp<u32>(token + 4) = static_cast<u32>(w.token.size());
