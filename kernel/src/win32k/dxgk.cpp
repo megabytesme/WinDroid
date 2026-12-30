@@ -409,6 +409,7 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
         std::memcpy(gp<void>(p + 0x7A0), gp<void>(p + 0x66C), 16);
         *gp<u64>(p + 0x7B0) = the_monitor();
         *gp<u32>(p + 0x7B8) = g_config.hdr ? 10 : 8;  // bits per colour
+        *gp<u32>(p + 0x7BC) = g_config.hdr ? 12 : 0;  // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 vs G22_P709
         constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};    // red, green, blue, white: {x, y} / 1024
         constexpr u32 kBt2020[] = {725, 299, 174, 816, 134, 47, 320, 337};  // red, green, blue, white: {x, y} / 1024
         std::memcpy(gp<void>(p + 0x7C0), g_config.hdr ? kBt2020 : kSrgb, sizeof kSrgb);

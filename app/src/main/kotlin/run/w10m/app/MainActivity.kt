@@ -221,9 +221,9 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Requests COLOR_MODE_HDR and a 10-bit BT.2020 PQ surface when opted in on an HDR10-capable display. */
+    /** Requests COLOR_MODE_HDR and a 10-bit BT.2020 PQ surface matched to the running session's HDR state. */
     private fun applyDisplayColorMode() {
-        val wantHdr = session.windows.hdr && supportsHdr10(this, display)
+        val wantHdr = session.hdrActive && supportsHdr10(this, display)
         val mode = if (wantHdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
         if (window.colorMode != mode) {
             window.colorMode = mode
