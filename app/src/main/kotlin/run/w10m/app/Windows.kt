@@ -883,6 +883,7 @@ class Windows(private val context: Context) {
             environment()["TMPDIR"] = context.cacheDir.path
             environment()["POCKETNT_SCREEN_SIZE"] = "${width}x$height"
             environment()["POCKETNT_REFRESH_RATE"] = "${refreshHz.coerceIn(30, 240)}"
+            if (hdr && supportsHdr10(context, null)) environment()["POCKETNT_HDR"] = "1"
             environment()["POCKETNT_LOG_LIMIT"] = "4000000"
             if (showFps && verboseLog) environment()["POCKETNT_FLIPSTATS"] = "1"
             // Said in either case: a kernel that is older than the driver takes it for every program if nothing is said.

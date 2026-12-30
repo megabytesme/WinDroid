@@ -136,6 +136,9 @@ int main(int argc, char** argv) {
         const unsigned long rate = std::strtoul(hz, &end, 10);
         if (!*end && rate >= 30 && rate <= 240) g_config.refresh_rate = static_cast<u32>(rate);
     }
+    if (const char* hdr = std::getenv("POCKETNT_HDR")) {
+        g_config.hdr = hdr[0] == '1' && hdr[1] == '\0';
+    }
     if (root.empty()) {
         const char* env = std::getenv("POCKETNT_ROOT");
         root = env ? env : "rootfs";

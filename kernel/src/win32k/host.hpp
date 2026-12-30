@@ -7,16 +7,18 @@
 
 namespace pn::win32k {
 
-// The frame buffer (kFrameFd): a header page {u32 'PNTF', width, height, stride; u64 frames}
-// and 32-bit BGRX rows, top down.
+// The frame buffer (kFrameFd): a header page {u32 'PNTF', width, height, stride; u64 frames; u32 format}
+// and 32-bit rows (BGRA8 when format == 0, R10G10B10A2_UNORM BT.2020 PQ when format == 1), top down.
 constexpr u64 kFrameHeader = 4096;
 constexpr i32 kScreenMost = 3840;  // pixels each way; what is not used takes no memory
 constexpr u64 kFrameSize = kFrameHeader + u64(kScreenMost) * kScreenMost * 4;
+constexpr u32 kFrameFormatBgra8 = 0;
+constexpr u32 kFrameFormatRgb10A2Pq = 1;
 
 // scanout.cpp: what the window manager presents to the display itself. Rows of 32-bit pixels, some parts of them new;
-// rgba: red comes first; count: the program's number for it. False when it does not fit the screen.
+// rgba: red comes first (BGRA8/RGBA8); format: kFrameFormat*; count: the program's number for it. False when it does not fit the screen.
 struct Rect;
-bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count);
+bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count, u32 format = kFrameFormatBgra8);
 void flip_statistics(u64 at);  // for D3DKMTGetDeviceState
 
 // Sets up the screen and the desktop's own picture (view.cpp), before anything runs.

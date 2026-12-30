@@ -31,14 +31,16 @@ using namespace dxgk;
 
 namespace {
 
-u32* frame_buffer() {
+u8* frame_mapping() {
     static u8* at = [] {
         void* p = mmap(nullptr, kFrameSize, PROT_READ | PROT_WRITE, MAP_SHARED, kFrameFd, 0);
         if (p == MAP_FAILED) fatal("cannot map the frame buffer");
         return static_cast<u8*>(p);
     }();
-    return reinterpret_cast<u32*>(at + kFrameHeader);
+    return at;
 }
+u32* frame_buffer() { return reinterpret_cast<u32*>(frame_mapping() + kFrameHeader); }
+std::atomic<u32>& frame_format() { return *reinterpret_cast<std::atomic<u32>*>(frame_mapping() + 24); }
 
 // The refreshes of the display are counted by the performance counter: so many a second as g_config.refresh_rate says,
 // number n at time_of(n). (The products have room for 244 years at 240 Hz.)
@@ -152,10 +154,14 @@ FlipStats& flip_stats() {
 
 }  // namespace
 
-bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count) {
+bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count, u32 format) {
     if (w != screen_w() || h != screen_h()) {
         PN_INFO("[display] a picture of %dx%d for a screen of %dx%d", w, h, screen_w(), screen_h());
         return false;
+    }
+    const bool packed_direct = !rgba || format == kFrameFormatRgb10A2Pq;
+    if (frame_format().exchange(format, std::memory_order_release) != format) {
+        PN_INFO("[display] scanout format changed to %u (%s)", format, format == kFrameFormatRgb10A2Pq ? "R10G10B10A2 BT.2020 PQ" : "BGRA8");
     }
     u32* to = frame_buffer();
     u64 started = flip_stats().on ? interrupt_time_100ns() : 0, changed = 0;
@@ -165,14 +171,14 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
         if (r.empty()) continue;
         all = unite(all, r);
         changed += u64(r.right - r.left) * u64(r.bottom - r.top);
-        if (!rgba && r.width() == w && pitch == u32(w) * 4) {  // in one piece: half the time of row by row (docs/research/07-graphics.md, 4)
+        if (packed_direct && r.width() == w && pitch == u32(w) * 4) {  // in one piece: half the time of row by row (docs/research/07-graphics.md, 4)
             std::memcpy(to + size_t(r.top) * size_t(w), pixels + u64(r.top) * pitch, size_t(r.height()) * pitch);
             continue;
         }
         for (i32 y = r.top; y < r.bottom; ++y) {
             const u32* in = reinterpret_cast<const u32*>(pixels + u64(y) * pitch);
             u32* out = to + size_t(y) * size_t(w);
-            if (!rgba) std::copy(in + r.left, in + r.right, out + r.left);
+            if (packed_direct) std::copy(in + r.left, in + r.right, out + r.left);
             else
                 for (i32 x = r.left; x < r.right; ++x) out[x] = (in[x] & 0xFF00FF00) | (in[x] >> 16 & 0xFF) | (in[x] & 0xFF) << 16;
         }
@@ -290,23 +296,30 @@ NTSYS(NtGdiDdDDIGetYieldPercentage) {
 NTSYS(NtGdiDdDDIGetDisplayModeList) {
     u64 p = c.arg(0);
     if (!p || !is_adapter(*gp<u32>(p)) || gp<u32>(p)[1] != 0) return st::INVALID_PARAMETER;
-    constexpr u32 kModes = 1, kA8R8G8B8 = 21, kProgressive = 1, kIdentity = 1, kValidatedAgainstMonitor = 1;
+    constexpr u32 kA8R8G8B8 = 21, kA2B10G10R10 = 31, kProgressive = 1, kIdentity = 1, kValidatedAgainstMonitor = 1;
+    const u32 modes = g_config.hdr ? 2 : 1;
     u64 list = *gp<u64>(p + 8);
     u32& count = *gp<u32>(p + 0x10);
     if (!list) {
-        count = kModes;
+        count = modes;
         return st::SUCCESS;
     }
-    if (count < kModes) {
-        count = kModes;
+    if (count < modes) {
+        count = modes;
         return st::BUFFER_TOO_SMALL;
     }
     u32* m = gp<u32>(list);
     const u32 rate = g_config.refresh_rate;
-    const u32 mode[11] = {u32(screen_w()), u32(screen_h()), kA8R8G8B8, rate, rate, 1, kProgressive, kIdentity, 0,
-                          kValidatedAgainstMonitor, 0};
-    std::copy(mode, mode + 11, m);
-    count = kModes;
+    // Keep BGRA8 first so UIXRender (which picks the first B8G8R8A8_UNORM mode) remains happy while dwmcore also sees 10-bit.
+    const u32 mode8[11] = {u32(screen_w()), u32(screen_h()), kA8R8G8B8, rate, rate, 1, kProgressive, kIdentity, 0,
+                           kValidatedAgainstMonitor, 0};
+    std::copy(mode8, mode8 + 11, m);
+    if (g_config.hdr) {
+        const u32 mode10[11] = {u32(screen_w()), u32(screen_h()), kA2B10G10R10, rate, rate, 1, kProgressive, kIdentity, 0,
+                                kValidatedAgainstMonitor, 0};
+        std::copy(mode10, mode10 + 11, m + 11);
+    }
+    count = modes;
     return st::SUCCESS;
 }
 

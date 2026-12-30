@@ -154,6 +154,9 @@ mod android {
     const GL_UNSIGNED_BYTE: GLenum = 0x1401;
     const GL_RGBA: GLenum = 0x1908;
     const GL_RGBA8: GLint = 0x8058;
+    const GL_RGB10_A2: GLint = 0x8059;
+    const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
+    const FRAME_FORMAT_RGB10A2_PQ: i32 = 1;
     const GL_LINEAR: GLint = 0x2601;
     const GL_CLAMP_TO_EDGE: GLint = 0x812F;
     const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -244,15 +247,28 @@ void main() {\n\
     o_color = vec4(pq, 1.0);\n\
 }\n\0";
 
+    const FRAG_SRC_PQ_PASSTHROUGH: &[u8] = b"#version 300 es\n\
+precision highp float;\n\
+in vec2 v_uv;\n\
+uniform sampler2D u_tex;\n\
+out vec4 o_color;\n\
+void main() {\n\
+    vec4 c = texture(u_tex, v_uv);\n\
+    o_color = vec4(c.rgb, 1.0);\n\
+}\n\0";
+
     struct GlState {
         dpy: EGLDisplay,
         surf: EGLSurface,
         ctx: EGLContext,
         prog: GLuint,
+        prog_pq: GLuint,
+        hdr_surface: bool,
         vao: GLuint,
         tex: GLuint,
         tex_w: i32,
         tex_h: i32,
+        tex_fmt: i32,
     }
 
     impl GlState {
@@ -317,28 +333,16 @@ void main() {\n\
             // DWM already paces frames to the display clock; avoid stalling an extra VSync here.
             eglSwapInterval(dpy, 0);
 
-            let vs = match Self::compile(GL_VERTEX_SHADER, VERT_SRC) {
-                Some(v) => v,
+            let prog = Self::link_program(VERT_SRC, if hdr { FRAG_SRC_HDR_PQ } else { FRAG_SRC });
+            let prog = match prog {
+                Some(p) => p,
                 None => { Self::teardown_egl(dpy, surf, ctx); return None; }
             };
-            let frag_src = if hdr { FRAG_SRC_HDR_PQ } else { FRAG_SRC };
-            let fs = match Self::compile(GL_FRAGMENT_SHADER, frag_src) {
-                Some(f) => f,
-                None => { glDeleteShader(vs); Self::teardown_egl(dpy, surf, ctx); return None; }
+            let prog_pq = if hdr {
+                Self::link_program(VERT_SRC, FRAG_SRC_PQ_PASSTHROUGH).unwrap_or(0)
+            } else {
+                0
             };
-            let prog = glCreateProgram();
-            glAttachShader(prog, vs);
-            glAttachShader(prog, fs);
-            glLinkProgram(prog);
-            glDeleteShader(vs);
-            glDeleteShader(fs);
-            let mut ok = 0;
-            glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
-            if ok == 0 {
-                glDeleteProgram(prog);
-                Self::teardown_egl(dpy, surf, ctx);
-                return None;
-            }
             let mut vao = 0;
             glGenVertexArrays(1, &mut vao);
             let mut tex = 0;
@@ -351,7 +355,28 @@ void main() {\n\
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glUseProgram(prog);
             glBindVertexArray(vao);
-            Some(Self { dpy, surf, ctx, prog, vao, tex, tex_w: 0, tex_h: 0 })
+            Some(Self { dpy, surf, ctx, prog, prog_pq, hdr_surface: hdr, vao, tex, tex_w: 0, tex_h: 0, tex_fmt: -1 })
+        }
+
+        unsafe fn link_program(vert_src: &[u8], frag_src: &[u8]) -> Option<GLuint> {
+            let vs = Self::compile(GL_VERTEX_SHADER, vert_src)?;
+            let fs = match Self::compile(GL_FRAGMENT_SHADER, frag_src) {
+                Some(f) => f,
+                None => { glDeleteShader(vs); return None; }
+            };
+            let prog = glCreateProgram();
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glLinkProgram(prog);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            let mut ok = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
+            if ok == 0 {
+                glDeleteProgram(prog);
+                return None;
+            }
+            Some(prog)
         }
 
         unsafe fn new(anw: *mut c_void, request_hdr: bool) -> Option<Self> {
@@ -380,30 +405,35 @@ void main() {\n\
 
         /// Uploads `[left, right) x [top, bottom)` in 128-row bands so both full-frame and large
         /// partial updates avoid the Android 16 VM GPU 3-page (12,288-byte) read-offset bug.
-        unsafe fn upload_rect(&self, from: *const u8, stride: i32, left: i32, top: i32, right: i32, bottom: i32) {
+        unsafe fn upload_rect(&self, from: *const u8, stride: i32, left: i32, top: i32, right: i32, bottom: i32, gl_type: GLenum) {
             let w = right - left;
             if w <= 0 || bottom <= top {
                 return;
             }
             for (y, rows) in upload_bands(top, bottom, UPLOAD_BAND_ROWS) {
                 let sub = from.add(y as usize * stride as usize + left as usize * 4);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, left, y, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, sub as *const c_void);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, left, y, w, rows, GL_RGBA, gl_type, sub as *const c_void);
             }
         }
 
-        unsafe fn draw(&mut self, from: *const u8, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+        unsafe fn draw(&mut self, from: *const u8, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
             if width <= 0 || height <= 0 || stride < width.saturating_mul(4) || (stride & 3) != 0 {
                 return -1;
             }
+            let use_pq = self.hdr_surface && self.prog_pq != 0 && format == FRAME_FORMAT_RGB10A2_PQ;
+            let internal_fmt = if use_pq { GL_RGB10_A2 } else { GL_RGBA8 };
+            let gl_type = if use_pq { GL_UNSIGNED_INT_2_10_10_10_REV } else { GL_UNSIGNED_BYTE };
+            let eff_fmt = if use_pq { FRAME_FORMAT_RGB10A2_PQ } else { 0 };
             let began = std::time::Instant::now();
             glBindTexture(GL_TEXTURE_2D, self.tex);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
-            if self.tex_w != width || self.tex_h != height {
+            if self.tex_w != width || self.tex_h != height || self.tex_fmt != eff_fmt {
                 // Allocate empty storage first, then upload in 128-row bands (see UPLOAD_BAND_ROWS).
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
+                glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, width, height, 0, GL_RGBA, gl_type, ptr::null());
                 self.tex_w = width;
                 self.tex_h = height;
-                self.upload_rect(from, stride, 0, 0, width, height);
+                self.tex_fmt = eff_fmt;
+                self.upload_rect(from, stride, 0, 0, width, height, gl_type);
             } else {
                 let l = left.clamp(0, width);
                 let t = top.clamp(0, height);
@@ -415,10 +445,10 @@ void main() {\n\
                     if dirty_px * 2 >= total_px {
                         // Orphan/ghost texture storage on large updates so the GPU does not stall waiting
                         // for the prior frame, then upload in 128-row bands to stay pixel-exact on the VM.
-                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
-                        self.upload_rect(from, stride, 0, 0, width, height);
+                        glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, width, height, 0, GL_RGBA, gl_type, ptr::null());
+                        self.upload_rect(from, stride, 0, 0, width, height, gl_type);
                     } else {
-                        self.upload_rect(from, stride, l, t, r, b);
+                        self.upload_rect(from, stride, l, t, r, b, gl_type);
                     }
                 }
             }
@@ -429,7 +459,7 @@ void main() {\n\
             if sw > 0 && sh > 0 {
                 glViewport(0, 0, sw, sh);
             }
-            glUseProgram(self.prog);
+            glUseProgram(if use_pq { self.prog_pq } else { self.prog });
             glBindVertexArray(self.vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             let took = began.elapsed().as_micros() as i32;
@@ -444,6 +474,9 @@ void main() {\n\
                 glDeleteTextures(1, &self.tex);
                 glDeleteVertexArrays(1, &self.vao);
                 glDeleteProgram(self.prog);
+                if self.prog_pq != 0 {
+                    glDeleteProgram(self.prog_pq);
+                }
                 Self::teardown_egl(self.dpy, self.surf, self.ctx);
             }
         }
@@ -479,7 +512,7 @@ void main() {\n\
     /// memory is as large as it says.
     #[no_mangle]
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "system" fn Java_run_w10m_app_Native_draw(env: Env, _: *mut c_void, handle: i64, picture: *mut c_void, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    unsafe extern "system" fn Java_run_w10m_app_Native_draw(env: Env, _: *mut c_void, handle: i64, picture: *mut c_void, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
         if handle == 0 { return -1; }
         let state = &mut *(handle as *mut WindowState);
         let address: extern "system" fn(Env, *mut c_void) -> *const u8 = std::mem::transmute((**env)[GET_DIRECT_BUFFER_ADDRESS]);
@@ -491,7 +524,7 @@ void main() {\n\
             state.gl = GlState::new(state.anw, state.hdr);
         }
         if let Some(gl) = state.gl.as_mut() {
-            let took = gl.draw(from, stride, width, height, left, top, right, bottom);
+            let took = gl.draw(from, stride, width, height, left, top, right, bottom, format);
             if took >= 0 { return took; }
             // Surface lost or swap failed; drop GL state so next surface recreates cleanly.
             state.gl = None;

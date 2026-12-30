@@ -107,7 +107,7 @@ class Screen(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         val f = frame ?: return
         if (window == 0L) return
         val began = System.nanoTime()
-        val copying = Native.draw(window, f.memory, f.stride, f.width, f.height, part.left, part.top, part.right, part.bottom)
+        val copying = Native.draw(window, f.memory, f.stride, f.width, f.height, part.left, part.top, part.right, part.bottom, f.format)
         if (copying >= 0) stats.add(copying, System.nanoTime() - began)
     }
 
@@ -179,7 +179,7 @@ internal object Native {
     @JvmStatic external fun close(window: Long)
 
     /** Shows a part of the picture. Gives the microseconds that uploading/copying took, or less than 0 if the window is not there. */
-    @JvmStatic external fun draw(window: Long, picture: ByteBuffer, stride: Int, width: Int, height: Int, left: Int, top: Int, right: Int, bottom: Int): Int
+    @JvmStatic external fun draw(window: Long, picture: ByteBuffer, stride: Int, width: Int, height: Int, left: Int, top: Int, right: Int, bottom: Int, format: Int): Int
 }
 
 /** What drawing costs, in the log every two seconds: `adb shell setprop log.tag.W10M.frames DEBUG`. */

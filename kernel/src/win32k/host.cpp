@@ -74,6 +74,7 @@ namespace {
 struct FrameHeader {
     u32 magic, width, height, stride;
     std::atomic<u64> frames;
+    std::atomic<u32> format;
 };
 
 u8* g_frame = nullptr;  // the screen's
@@ -566,6 +567,7 @@ bool signalled(const char16_t* event) {
     const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
     auto* h = reinterpret_cast<FrameHeader*>(g_frame);
     u64 written = 0, last_drawn = 0;
+    u32 last_format = kFrameFormatBgra8;
     pid_t loader = -1, lsass = -1, logon = -1;
     bool unwritten = false;
     Outside outside;
@@ -634,6 +636,11 @@ bool signalled(const char16_t* event) {
         for (auto& c : all)
             for (auto& l : own[c.get()]) say(*c, l);
         if (!dirty.empty()) {
+            const u32 fmt = h->format.load(std::memory_order_acquire);
+            if (fmt != last_format) {
+                last_format = fmt;
+                say(numbers('F', {static_cast<i32>(fmt)}));
+            }
             h->width = static_cast<u32>(g_w);
             h->height = static_cast<u32>(g_h);
             h->stride = static_cast<u32>(g_w * 4);
@@ -1014,6 +1021,7 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
     fh->width = static_cast<u32>(w);
     fh->height = static_cast<u32>(h);
     fh->stride = static_cast<u32>(w * 4);
+    fh->format.store(kFrameFormatBgra8, std::memory_order_release);
     std::thread([] { keep_time(g_busy); }).detach();
     if (!socket.empty()) {
         // Programs inherit the write end of the liveness pipe; this host stays for the display.

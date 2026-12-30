@@ -18,6 +18,7 @@ struct BootConfig {
     u32 cpus = 1;
     i32 screen_w = 1280, screen_h = 800;  // the display win32k draws on
     u32 refresh_rate = 60;                // that it is refreshed so often in a second (POCKETNT_REFRESH_RATE, 30 to 240)
+    bool hdr = false;                     // advertise R10G10B10A2 / BT.2020 display mode when opted in (POCKETNT_HDR=1)
     // --boot: the phone starts as it does by itself. wininit.exe runs, the registry's own list of services counts, and
     // nobody waits for services on a program's behalf.
     bool phone_boot = false;

@@ -408,9 +408,10 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
         *gp<u32>(p + 0x7EC) = 6;  // the primary one, and no copy of another
         std::memcpy(gp<void>(p + 0x7A0), gp<void>(p + 0x66C), 16);
         *gp<u64>(p + 0x7B0) = the_monitor();
-        *gp<u32>(p + 0x7B8) = 8;  // bits per colour
-        constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};  // red, green, blue, white: {x, y} / 1024
-        std::memcpy(gp<void>(p + 0x7C0), kSrgb, sizeof kSrgb);
+        *gp<u32>(p + 0x7B8) = g_config.hdr ? 10 : 8;  // bits per colour
+        constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};    // red, green, blue, white: {x, y} / 1024
+        constexpr u32 kBt2020[] = {725, 299, 174, 816, 134, 47, 320, 337};  // red, green, blue, white: {x, y} / 1024
+        std::memcpy(gp<void>(p + 0x7C0), g_config.hdr ? kBt2020 : kSrgb, sizeof kSrgb);
         return st::SUCCESS;
     }
     case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws
@@ -667,9 +668,10 @@ NTSYS(NtGdiDdDDIPresent) {
     if (ctx && windows_mobile() && *gp<u32>(p + 0x168)) return present_token(p, ctx);
     if (!ctx || !src || !src->memory) return st::INVALID_PARAMETER;
     auto& a = src->what;
-    // DXGI formats: B8G8R8A8, B8G8R8X8 and R8G8B8A8, each with their sRGB and typeless kin.
+    // DXGI formats: B8G8R8A8, B8G8R8X8, R8G8B8A8 (with sRGB/typeless), and R10G10B10A2 when POCKETNT_HDR=1.
     bool bgra = (a.format >= 87 && a.format <= 88) || (a.format >= 90 && a.format <= 93), rgba = a.format >= 27 && a.format <= 29;
-    if (!bgra && !rgba) {
+    bool rgb10a2 = g_config.hdr && (a.format == 23 || a.format == 24);
+    if (!bgra && !rgba && !rgb10a2) {
         PN_INFO("[dxgk] a frame of format %u is not supported", a.format);
         return st::NOT_SUPPORTED;
     }
@@ -691,7 +693,8 @@ NTSYS(NtGdiDdDDIPresent) {
         }
         for (auto& r : parts) PN_TRACE("    part %d,%d,%d,%d", r.left, r.top, r.right, r.bottom);
         if (parts.empty() || !display().flips) parts = {{0, 0, static_cast<i32>(a.width), static_cast<i32>(a.height)}};
-        if (!flip(gp<u8>(src->memory), a.pitch, static_cast<i32>(a.width), static_cast<i32>(a.height), parts, rgba, *gp<u32>(p + 0x50)))
+        if (!flip(gp<u8>(src->memory), a.pitch, static_cast<i32>(a.width), static_cast<i32>(a.height), parts, rgba, *gp<u32>(p + 0x50),
+                  rgb10a2 ? kFrameFormatRgb10A2Pq : kFrameFormatBgra8))
             return st::INVALID_PARAMETER;
         frame_done(p);
         return st::SUCCESS;
