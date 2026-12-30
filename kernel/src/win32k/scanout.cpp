@@ -42,83 +42,25 @@ u8* frame_mapping() {
 }
 u32* frame_buffer() { return reinterpret_cast<u32*>(frame_mapping() + kFrameHeader); }
 u32* hdr_shadow_buffer() {
-    // Upper portion of kFrameFd (offset 32 MiB, ~24 MiB room): stores the latest raw R10G10B10A2 PQ frame.
-    // Only dwm.exe's flip() writes to frame_buffer(), eliminating cross-process flicker and tearing.
-    return reinterpret_cast<u32*>(frame_mapping() + (32u << 20));
+    // Upper portion of kFrameFd (offset 32 MiB, ~24 MiB room): stores the raw unmodified R10G10B10A2 PQ plane
+    // for zero-CPU GPU two-plane compositing in w10m-screen.
+    return reinterpret_cast<u32*>(frame_mapping() + kHdrPlaneOffset);
 }
-bool hdr_shadow_fits(i32 w, i32 h) { return w > 0 && h > 0 && u64(w) * u64(h) * 4 <= (24u << 20); }
+bool hdr_shadow_fits(u32 stride, i32 h) { return stride > 0 && h > 0 && u64(stride) * u64(h) <= (24u << 20); }
 std::atomic<u32>& frame_format() { return *reinterpret_cast<std::atomic<u32>*>(frame_mapping() + 24); }
 std::atomic<u64>& last_hdr_direct_100ns() { return *reinterpret_cast<std::atomic<u64>*>(frame_mapping() + 32); }
 
-// Returns approximate 8-bit sRGB [0,255] produced by dwmcore's PQ->sRGB tone-mapper for a 10-bit PQ code [0,1023].
-// Uses a 1024-entry LUT referencing 203-nit SDR white so any SDR overlay/navbar/flyout that differs from the
-// underlying HDR app pixel is detected and composited on top in 203-nit PQ.
-u8 pq10_to_srgb8_est(u32 pq10) {
-    static u8 lut[1024];
-    static bool init = false;
-    if (!init) {
-        constexpr float m1 = 2610.0f / 16384.0f;
-        constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
-        constexpr float c1 = 3424.0f / 4096.0f;
-        constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
-        constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
-        for (int i = 0; i < 1024; ++i) {
-            const float e = std::pow(i / 1023.0f, 1.0f / m2);
-            const float num = std::max(0.0f, e - c1);
-            const float den = c2 - c3 * e;
-            const float y = den > 0.0f ? std::pow(num / den, 1.0f / m1) : 1.0f;  // [0, 1] of 10000 nits
-            const float lin = std::clamp(y / 0.0203f, 0.0f, 1.0f);               // relative to 203-nit SDR white
-            const float srgb = lin <= 0.0031308f ? 12.92f * lin : 1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f;
-            lut[i] = static_cast<u8>(std::clamp(srgb, 0.0f, 1.0f) * 255.0f + 0.5f);
-        }
-        init = true;
-    }
-    return lut[pq10 & 1023u];
-}
-
-u32 pq_encode_10(float linear_2020) {
-    static u16 lut[4096];
-    static bool init = false;
-    if (!init) {
-        constexpr float m1 = 2610.0f / 16384.0f;
-        constexpr float m2 = 2523.0f / 4096.0f * 128.0f;
-        constexpr float c1 = 3424.0f / 4096.0f;
-        constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
-        constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
-        lut[0] = 0;
-        for (int i = 1; i < 4096; ++i) {
-            const float y = (i / 4095.0f) * 0.0203f;  // 0..203 nits / 10000 nits
-            const float p = std::pow(y, m1);
-            const float pq = std::pow((c1 + c2 * p) / (1.0f + c3 * p), m2);
-            lut[i] = static_cast<u16>(std::clamp(pq, 0.0f, 1.0f) * 1023.0f + 0.5f);
-        }
-        init = true;
-    }
-    if (linear_2020 <= 0.0f) return 0;
-    const int idx = std::min(4095, static_cast<int>(linear_2020 * 4095.0f + 0.5f));
-    return lut[idx];
-}
-
-u32 srgb_to_rgb10a2_pq(u32 p, bool rgba) {
-    static float lut[256];
-    static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 256; ++i) {
-            const float v = i / 255.0f;
-            lut[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
-        }
-        init = true;
-    }
-    const u32 r8 = rgba ? (p & 0xFF) : (p >> 16 & 0xFF);
-    const u32 g8 = p >> 8 & 0xFF;
-    const u32 b8 = rgba ? (p >> 16 & 0xFF) : (p & 0xFF);
-    const float r = lut[r8], g = lut[g8], b = lut[b8];
-    if (r == 0.0f && g == 0.0f && b == 0.0f) return 3u << 30;
-    const float r2 = 0.6274040f * r + 0.3292820f * g + 0.0433136f * b;
-    const float g2 = 0.0690970f * r + 0.9195400f * g + 0.0113612f * b;
-    const float b2 = 0.0163916f * r + 0.0880132f * g + 0.8955950f * b;
-    return (3u << 30) | (pq_encode_10(b2) << 20) | (pq_encode_10(g2) << 10) | pq_encode_10(r2);
-}
+struct HdrMeta {
+    u32 active;
+    u32 w;
+    u32 h;
+    u32 stride;
+    i32 dst[4];
+    u32 occ_count;
+    i32 occ[kHdrMaxOccluders][4];
+    u32 pid;
+};
+HdrMeta& hdr_meta() { return *reinterpret_cast<HdrMeta*>(frame_mapping() + kHdrMetaOffset); }
 
 // The refreshes of the display are counted by the performance counter: so many a second as g_config.refresh_rate says,
 // number n at time_of(n). (The products have room for 244 years at 240 Hz.)
@@ -238,65 +180,94 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
         return false;
     }
     const u64 now = interrupt_time_100ns();
-    // Single-writer compositor: while an HDR10 swap chain is actively updating hdr_shadow_buffer(),
-    // dwm.exe is the ONLY writer to frame_buffer(). It keeps raw 10-bit PQ pixels wherever dwmcore's
-    // BGRA8 output matches the HDR pixel's sRGB estimate, and composites any differing SDR element
-    // (navbar, flyout, toast, Action Center, Start menu, overlapping windows) in 203-nit PQ.
-    if (g_config.hdr && format == kFrameFormatBgra8 && hdr_shadow_fits(w, h)) {
+    // Two-plane GPU HDR10 path: when an HDR10 swap chain is updating hdr_shadow_buffer(), write only
+    // its real win32k destination rect and occluding windows into HdrMeta, and copy dwmcore's BGRA8
+    // plane unmodified. w10m-screen composites both planes in OpenGL ES 3.0 with zero CPU PQ math.
+    bool two_plane = false;
+    if (g_config.hdr && format == kFrameFormatBgra8) {
         const u64 last = last_hdr_direct_100ns().load(std::memory_order_acquire);
-        if (last && now >= last && (now - last) < 10'000'000) {
-            const bool fmt_changed = frame_format().exchange(kFrameFormatRgb10A2Pq, std::memory_order_release) != kFrameFormatRgb10A2Pq;
-            if (fmt_changed) {
-                PN_INFO("[display] scanout format changed to 1 (R10G10B10A2 BT.2020 PQ, single-writer HDR+SDR)");
-            }
-            const u32* shadow = hdr_shadow_buffer();
-            u32* to = frame_buffer();
-            Rect all;
-            const std::vector<Rect> full_rect{{0, 0, w, h}};
-            for (Rect r : (fmt_changed ? full_rect : parts)) {
-                r = intersect(r, Rect{0, 0, w, h});
-                if (r.empty()) continue;
-                all = unite(all, r);
-                for (i32 y = r.top; y < r.bottom; ++y) {
-                    const u32* in = reinterpret_cast<const u32*>(pixels + u64(y) * pitch);
-                    const u32* hp_row = shadow + size_t(y) * size_t(w);
-                    u32* out = to + size_t(y) * size_t(w);
-                    for (i32 x = r.left; x < r.right; ++x) {
-                        const u32 dwm = in[x];
-                        const int dr = int(rgba ? (dwm & 0xFF) : (dwm >> 16 & 0xFF));
-                        const int dg = int(dwm >> 8 & 0xFF);
-                        const int db = int(rgba ? (dwm >> 16 & 0xFF) : (dwm & 0xFF));
-                        const u32 hp = hp_row[x];
-                        const int er = pq10_to_srgb8_est(hp & 1023u);
-                        const int eg = pq10_to_srgb8_est((hp >> 10) & 1023u);
-                        const int eb = pq10_to_srgb8_est((hp >> 20) & 1023u);
-                        const bool both_bright = std::max({dr, dg, db}) >= 220 && std::max({er, eg, eb}) >= 220;
-                        constexpr int kTol = 56;
-                        if (both_bright || (std::abs(dr - er) <= kTol && std::abs(dg - eg) <= kTol && std::abs(db - eb) <= kTol)) {
-                            out[x] = hp;
-                        } else {
-                            out[x] = srgb_to_rgb10a2_pq(dwm, rgba);
+        if (last && now >= last && (now - last) < 10'000'000 && hdr_meta().w > 0 && hdr_meta().h > 0) {
+            two_plane = true;
+            HdrMeta& m = hdr_meta();
+            Rect dst{0, 0, w, h};
+            Rect occ[kHdrMaxOccluders];
+            u32 occ_n = 0;
+            bool found_hdr = false;
+            {
+                UserGuard g;
+                Window* hdr_w = nullptr;
+                for (Window* k = desktop()->first_child(); k; k = k->next()) {
+                    if (!k->visible() || k->destroying || (k->style() & WS_MINIMIZE)) continue;
+                    const Rect kr = intersect(k->rect(), Rect{0, 0, w, h});
+                    if (kr.empty()) continue;
+                    if (m.pid && k->pid == m.pid) {
+                        hdr_w = k;
+                        found_hdr = true;
+                        dst = kr;
+                        break;
+                    }
+                    // On W10M, a UWP CoreWindow may be hosted inside an ApplicationFrameWindow owned by another process.
+                    bool matched_child = false;
+                    for (Window* ch = k->first_child(); ch; ch = ch->next()) {
+                        if (!ch->visible() || ch->destroying || (ch->style() & WS_MINIMIZE)) continue;
+                        if (m.pid && ch->pid == m.pid) {
+                            const Rect cr = intersect(ch->rect(), Rect{0, 0, w, h});
+                            if (!cr.empty()) {
+                                hdr_w = k;
+                                found_hdr = true;
+                                dst = cr;
+                                matched_child = true;
+                                break;
+                            }
                         }
                     }
+                    if (matched_child) break;
+                    if (occ_n < kHdrMaxOccluders) occ[occ_n++] = kr;
+                }
+                if (!hdr_w) {
+                    occ_n = 0;
+                    // MinUser CoreWindows are not in desktop()->first_child(); reserve W10M's 48-epx navigation bar
+                    // (width-scaled from 360 epx = 192 px on 1440x2560, matching dwmcore's CoreWindow height exactly).
+                    const i32 nav_h = std::min(h / 4, w * 48 / 360);
+                    dst = Rect{0, 0, w, std::max(1, h - nav_h)};
+                } else {
+                    u32 kept = 0;
+                    for (u32 i = 0; i < occ_n; ++i) {
+                        const Rect ir = intersect(occ[i], dst);
+                        if (!ir.empty()) occ[kept++] = ir;
+                    }
+                    occ_n = kept;
                 }
             }
-            if (!all.empty()) {
-                UserGuard g;
-                display().dirty = unite(display().dirty, all);
-                ++display().flips;
+            m.dst[0] = dst.left;
+            m.dst[1] = dst.top;
+            m.dst[2] = dst.right;
+            m.dst[3] = dst.bottom;
+            m.occ_count = occ_n;
+            for (u32 i = 0; i < occ_n; ++i) {
+                m.occ[i][0] = occ[i].left;
+                m.occ[i][1] = occ[i].top;
+                m.occ[i][2] = occ[i].right;
+                m.occ[i][3] = occ[i].bottom;
             }
-            display().ev.notify_all();
-            auto& c = display_clock();
-            std::lock_guard lk(c.mu);
-            c.go_on(refresh_at(now));
-            c.coming.push_back({count, refresh_at(now) + 1, time_of(refresh_count(now) + 1)});
-            return true;
+            m.active = 1;
+            static i32 prev_dst[4] = {-1, -1, -1, -1};
+            static u32 prev_occ = ~0u;
+            if (prev_dst[0] != m.dst[0] || prev_dst[1] != m.dst[1] || prev_dst[2] != m.dst[2] || prev_dst[3] != m.dst[3] || prev_occ != occ_n) {
+                logf("[display] two-plane HDR10 pid=%u found=%d dst=%d,%d,%d,%d occ=%u src=%ux%u screen=%dx%d",
+                     m.pid, found_hdr ? 1 : 0, m.dst[0], m.dst[1], m.dst[2], m.dst[3], occ_n, m.w, m.h, w, h);
+                std::copy(m.dst, m.dst + 4, prev_dst);
+                prev_occ = occ_n;
+            }
         }
     }
+    const u32 out_fmt = two_plane ? kFrameFormatTwoPlaneHdr : format;
     const bool packed_direct = !rgba || format == kFrameFormatRgb10A2Pq;
-    const bool fmt_changed = frame_format().exchange(format, std::memory_order_release) != format;
+    const bool fmt_changed = frame_format().exchange(out_fmt, std::memory_order_release) != out_fmt;
     if (fmt_changed) {
-        PN_INFO("[display] scanout format changed to %u (%s)", format, format == kFrameFormatRgb10A2Pq ? "R10G10B10A2 BT.2020 PQ" : "BGRA8");
+        PN_INFO("[display] scanout format changed to %u (%s)", out_fmt,
+                out_fmt == kFrameFormatTwoPlaneHdr ? "two-plane HDR10+SDR" :
+                out_fmt == kFrameFormatRgb10A2Pq ? "R10G10B10A2 BT.2020 PQ" : "BGRA8");
     }
     u32* to = frame_buffer();
     u64 started = flip_stats().on ? interrupt_time_100ns() : 0, changed = 0;
@@ -333,27 +304,23 @@ bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& pa
     return true;
 }
 
-void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h) {
+void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h, u32 hdr_pid) {
     if (!pixels || w <= 0 || h <= 0 || pitch < u32(w) * 4) return;
-    const i32 sw = screen_w(), sh = screen_h();
-    if (!hdr_shadow_fits(sw, sh)) return;
-    u32* shadow = hdr_shadow_buffer();
-    if (w == sw && h == sh && pitch == u32(sw) * 4) {
-        std::memcpy(shadow, pixels, size_t(sh) * pitch);
+    const u32 stride = u32(w) * 4;
+    if (!hdr_shadow_fits(stride, h)) return;
+    u8* shadow = reinterpret_cast<u8*>(hdr_shadow_buffer());
+    if (pitch == stride) {
+        std::memcpy(shadow, pixels, size_t(h) * stride);
     } else {
-        // Match dwmcore's CoreWindow placement: full width above the W10M navigation bar (~7.5% height).
-        const i32 dst_h = sh - (sh * 3 / 40);
-        std::memset(shadow + size_t(dst_h) * size_t(sw), 0, size_t(sh - dst_h) * size_t(sw) * 4);
-        for (i32 y = 0; y < dst_h; ++y) {
-            const i32 sy = static_cast<i32>(static_cast<i64>(y) * h / dst_h);
-            const u32* in = reinterpret_cast<const u32*>(pixels + u64(sy) * pitch);
-            u32* out = shadow + size_t(y) * size_t(sw);
-            for (i32 x = 0; x < sw; ++x) {
-                const i32 sx = static_cast<i32>(static_cast<i64>(x) * w / sw);
-                out[x] = in[sx];
-            }
+        for (i32 y = 0; y < h; ++y) {
+            std::memcpy(shadow + size_t(y) * stride, pixels + u64(y) * pitch, stride);
         }
     }
+    HdrMeta& m = hdr_meta();
+    m.w = u32(w);
+    m.h = u32(h);
+    m.stride = stride;
+    m.pid = hdr_pid;
     last_hdr_direct_100ns().store(interrupt_time_100ns(), std::memory_order_release);
 }
 

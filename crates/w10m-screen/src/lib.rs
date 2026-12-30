@@ -90,6 +90,7 @@ mod android {
     type Env = *mut *const [*const c_void; 233];
     /// Its number in JNI's table of functions, which never changes.
     const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+    const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 
     #[link(name = "android")]
     extern "C" {
@@ -157,6 +158,12 @@ mod android {
     const GL_RGB10_A2: GLint = 0x8059;
     const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
     const FRAME_FORMAT_RGB10A2_PQ: i32 = 1;
+    const FRAME_FORMAT_TWO_PLANE_HDR: i32 = 2;
+    const HDR_PLANE_OFFSET: usize = 32 << 20;
+    const HDR_META_OFFSET: usize = 40;
+    const HDR_MAX_OCCLUDERS: usize = 16;
+    const GL_TEXTURE0: GLenum = 0x84C0;
+    const GL_TEXTURE1: GLenum = 0x84C1;
     const GL_LINEAR: GLint = 0x2601;
     const GL_CLAMP_TO_EDGE: GLint = 0x812F;
     const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -183,6 +190,12 @@ mod android {
         fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint);
         fn glDeleteProgram(program: GLuint);
         fn glUseProgram(program: GLuint);
+        fn glGetUniformLocation(program: GLuint, name: *const c_char) -> GLint;
+        fn glUniform1i(location: GLint, v0: GLint);
+        fn glUniform2f(location: GLint, v0: f32, v1: f32);
+        fn glUniform4f(location: GLint, v0: f32, v1: f32, v2: f32, v3: f32);
+        fn glUniform4fv(location: GLint, count: GLsizei, value: *const f32);
+        fn glActiveTexture(texture: GLenum);
         fn glGenTextures(n: GLsizei, textures: *mut GLuint);
         fn glBindTexture(target: GLenum, texture: GLuint);
         fn glTexParameteri(target: GLenum, pname: GLenum, param: GLint);
@@ -257,18 +270,134 @@ void main() {\n\
     o_color = vec4(c.rgb, 1.0);\n\
 }\n\0";
 
+    // Composites the raw R10G10B10A2 BT.2020 PQ plane inside u_dst (minus any occluding SDR window
+    // rects in u_occ) over dwmcore's BGRA8 SDR frame converted to 203-nit BT.2020 PQ.
+    // For DirectComposition overlays without separate win32k HWNDs (navbar, volume flyout, toast,
+    // Action Center), compares exact BT.2020->BT.709 sRGB float predictions against dwmcore's output.
+    const FRAG_SRC_TWO_PLANE_HDR: &[u8] = b"#version 300 es\n\
+precision highp float;\n\
+in vec2 v_uv;\n\
+uniform sampler2D u_tex;\n\
+uniform sampler2D u_hdr;\n\
+uniform vec2 u_screen;\n\
+uniform vec4 u_dst;\n\
+uniform int u_occ_count;\n\
+uniform vec4 u_occ[16];\n\
+out vec4 o_color;\n\
+vec3 srgb_to_linear(vec3 v) {\n\
+    vec3 lo = v / 12.92;\n\
+    vec3 hi = pow((v + 0.055) / 1.055, vec3(2.4));\n\
+    return mix(lo, hi, step(vec3(0.04045), v));\n\
+}\n\
+vec3 linear_to_srgb(vec3 v) {\n\
+    v = clamp(v, 0.0, 1.0);\n\
+    vec3 lo = v * 12.92;\n\
+    vec3 hi = 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055;\n\
+    return mix(lo, hi, step(vec3(0.0031308), v));\n\
+}\n\
+vec3 pq_to_linear(vec3 pq) {\n\
+    const float m1 = 2610.0 / 16384.0;\n\
+    const float m2 = 2523.0 / 4096.0 * 128.0;\n\
+    const float c1 = 3424.0 / 4096.0;\n\
+    const float c2 = 2413.0 / 4096.0 * 32.0;\n\
+    const float c3 = 2392.0 / 4096.0 * 32.0;\n\
+    vec3 e = pow(max(pq, vec3(0.0)), vec3(1.0 / m2));\n\
+    vec3 num = max(e - c1, vec3(0.0));\n\
+    vec3 den = max(c2 - c3 * e, vec3(1e-6));\n\
+    return pow(num / den, vec3(1.0 / m1));\n\
+}\n\
+vec3 linear_to_pq(vec3 y) {\n\
+    const float m1 = 2610.0 / 16384.0;\n\
+    const float m2 = 2523.0 / 4096.0 * 128.0;\n\
+    const float c1 = 3424.0 / 4096.0;\n\
+    const float c2 = 2413.0 / 4096.0 * 32.0;\n\
+    const float c3 = 2392.0 / 4096.0 * 32.0;\n\
+    vec3 p = pow(clamp(y, 0.0, 1.0), vec3(m1));\n\
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3(m2));\n\
+}\n\
+void main() {\n\
+    vec4 sc = texture(u_tex, v_uv);\n\
+    vec3 sdr_srgb = vec3(sc.b, sc.g, sc.r);\n\
+    const mat3 k709To2020 = mat3(\n\
+        0.6274040, 0.0690970, 0.0163916,\n\
+        0.3292820, 0.9195400, 0.0880132,\n\
+        0.0433136, 0.0113612, 0.8955950\n\
+    );\n\
+    const mat3 k2020To709 = mat3(\n\
+        1.6604910, -0.1245505, -0.0181508,\n\
+       -0.5876411,  1.1328999, -0.1005789,\n\
+       -0.0728499, -0.0083494,  1.1187297\n\
+    );\n\
+    vec3 sdr_pq = linear_to_pq(k709To2020 * srgb_to_linear(sdr_srgb) * 0.0203);\n\
+    vec2 px = v_uv * u_screen;\n\
+    bool in_hdr = px.x >= u_dst.x && px.x < u_dst.z && px.y >= u_dst.y && px.y < u_dst.w;\n\
+    if (in_hdr) {\n\
+        for (int i = 0; i < 16; ++i) {\n\
+            if (i >= u_occ_count) break;\n\
+            vec4 o = u_occ[i];\n\
+            if (px.x >= o.x && px.x < o.z && px.y >= o.y && px.y < o.w) {\n\
+                in_hdr = false;\n\
+                break;\n\
+            }\n\
+        }\n\
+    }\n\
+    if (!in_hdr) {\n\
+        o_color = vec4(sdr_pq, 1.0);\n\
+        return;\n\
+    }\n\
+    vec2 sz = max(u_dst.zw - u_dst.xy, vec2(1.0));\n\
+    vec2 huv = (px - u_dst.xy) / sz;\n\
+    vec3 hpq = texture(u_hdr, huv).rgb;\n\
+    vec3 hlin2020 = pq_to_linear(hpq);\n\
+    vec3 est709 = k2020To709 * (hlin2020 / 0.0203);\n\
+    vec3 est_srgb = linear_to_srgb(est709);\n\
+    vec3 diff = abs(sdr_srgb - est_srgb);\n\
+    float max_diff = max(diff.r, max(diff.g, diff.b));\n\
+    float h_peak = max(est709.r, max(est709.g, est709.b));\n\
+    float s_peak = max(sdr_srgb.r, max(sdr_srgb.g, sdr_srgb.b));\n\
+    if (s_peak < 0.08 && max_diff > 0.10) {\n\
+        o_color = vec4(sdr_pq, 1.0);\n\
+        return;\n\
+    }\n\
+    bool highlight = (h_peak > 1.05 && s_peak >= 0.80 && max_diff < 0.25);\n\
+    float overlay_alpha = highlight ? 0.0 : smoothstep(0.08, 0.16, max_diff);\n\
+    o_color = vec4(mix(hpq, sdr_pq, overlay_alpha), 1.0);\n\
+}\n\0";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HdrMeta {
+        active: u32,
+        w: u32,
+        h: u32,
+        stride: u32,
+        dst: [i32; 4],
+        occ_count: u32,
+        occ: [[i32; 4]; HDR_MAX_OCCLUDERS],
+    }
+
     struct GlState {
         dpy: EGLDisplay,
         surf: EGLSurface,
         ctx: EGLContext,
         prog: GLuint,
         prog_pq: GLuint,
+        prog_two: GLuint,
+        loc_two_tex: GLint,
+        loc_two_hdr: GLint,
+        loc_two_screen: GLint,
+        loc_two_dst: GLint,
+        loc_two_occ_count: GLint,
+        loc_two_occ: GLint,
         hdr_surface: bool,
         vao: GLuint,
         tex: GLuint,
         tex_w: i32,
         tex_h: i32,
         tex_fmt: i32,
+        tex_hdr: GLuint,
+        tex_hdr_w: i32,
+        tex_hdr_h: i32,
     }
 
     impl GlState {
@@ -343,6 +472,23 @@ void main() {\n\
             } else {
                 0
             };
+            let prog_two = if hdr {
+                Self::link_program(VERT_SRC, FRAG_SRC_TWO_PLANE_HDR).unwrap_or(0)
+            } else {
+                0
+            };
+            let (loc_two_tex, loc_two_hdr, loc_two_screen, loc_two_dst, loc_two_occ_count, loc_two_occ) = if prog_two != 0 {
+                (
+                    glGetUniformLocation(prog_two, b"u_tex\0".as_ptr() as *const c_char),
+                    glGetUniformLocation(prog_two, b"u_hdr\0".as_ptr() as *const c_char),
+                    glGetUniformLocation(prog_two, b"u_screen\0".as_ptr() as *const c_char),
+                    glGetUniformLocation(prog_two, b"u_dst\0".as_ptr() as *const c_char),
+                    glGetUniformLocation(prog_two, b"u_occ_count\0".as_ptr() as *const c_char),
+                    glGetUniformLocation(prog_two, b"u_occ\0".as_ptr() as *const c_char),
+                )
+            } else {
+                (-1, -1, -1, -1, -1, -1)
+            };
             let mut vao = 0;
             glGenVertexArrays(1, &mut vao);
             let mut tex = 0;
@@ -352,10 +498,25 @@ void main() {\n\
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            let mut tex_hdr = 0;
+            if hdr {
+                glGenTextures(1, &mut tex_hdr);
+                glBindTexture(GL_TEXTURE_2D, tex_hdr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glBindTexture(GL_TEXTURE_2D, tex);
+            }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glUseProgram(prog);
             glBindVertexArray(vao);
-            Some(Self { dpy, surf, ctx, prog, prog_pq, hdr_surface: hdr, vao, tex, tex_w: 0, tex_h: 0, tex_fmt: -1 })
+            Some(Self {
+                dpy, surf, ctx, prog, prog_pq, prog_two,
+                loc_two_tex, loc_two_hdr, loc_two_screen, loc_two_dst, loc_two_occ_count, loc_two_occ,
+                hdr_surface: hdr, vao, tex, tex_w: 0, tex_h: 0, tex_fmt: -1,
+                tex_hdr, tex_hdr_w: 0, tex_hdr_h: 0,
+            })
         }
 
         unsafe fn link_program(vert_src: &[u8], frag_src: &[u8]) -> Option<GLuint> {
@@ -416,15 +577,28 @@ void main() {\n\
             }
         }
 
-        unsafe fn draw(&mut self, from: *const u8, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
+        unsafe fn draw(&mut self, from: *const u8, full: *const u8, full_len: usize, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
             if width <= 0 || height <= 0 || stride < width.saturating_mul(4) || (stride & 3) != 0 {
                 return -1;
             }
-            let use_pq = self.hdr_surface && self.prog_pq != 0 && format == FRAME_FORMAT_RGB10A2_PQ;
+            let two_plane_meta = if self.hdr_surface && self.prog_two != 0 && self.tex_hdr != 0 && format == FRAME_FORMAT_TWO_PLANE_HDR && !full.is_null() && full_len >= HDR_PLANE_OFFSET + 4 {
+                let m = ptr::read_unaligned(full.add(HDR_META_OFFSET) as *const HdrMeta);
+                let plane_bytes = (m.stride as usize).saturating_mul(m.h as usize);
+                if m.active != 0 && m.w > 0 && m.h > 0 && m.stride >= m.w.saturating_mul(4) && (m.stride & 3) == 0 && HDR_PLANE_OFFSET.saturating_add(plane_bytes) <= full_len {
+                    Some(m)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let use_two = two_plane_meta.is_some();
+            let use_pq = !use_two && self.hdr_surface && self.prog_pq != 0 && format == FRAME_FORMAT_RGB10A2_PQ;
             let internal_fmt = if use_pq { GL_RGB10_A2 } else { GL_RGBA8 };
             let gl_type = if use_pq { GL_UNSIGNED_INT_2_10_10_10_REV } else { GL_UNSIGNED_BYTE };
             let eff_fmt = if use_pq { FRAME_FORMAT_RGB10A2_PQ } else { 0 };
             let began = std::time::Instant::now();
+            glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, self.tex);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
             if self.tex_w != width || self.tex_h != height || self.tex_fmt != eff_fmt {
@@ -452,6 +626,20 @@ void main() {\n\
                     }
                 }
             }
+            if let Some(m) = two_plane_meta {
+                let hw = m.w as i32;
+                let hh = m.h as i32;
+                let hs = m.stride as i32;
+                let hdr_ptr = full.add(HDR_PLANE_OFFSET);
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, self.tex_hdr);
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, hs / 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, hw, hh, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, ptr::null());
+                self.tex_hdr_w = hw;
+                self.tex_hdr_h = hh;
+                self.upload_rect(hdr_ptr, hs, 0, 0, hw, hh, GL_UNSIGNED_INT_2_10_10_10_REV);
+                glActiveTexture(GL_TEXTURE0);
+            }
             let mut sw = 0;
             let mut sh = 0;
             eglQuerySurface(self.dpy, self.surf, EGL_WIDTH, &mut sw);
@@ -459,7 +647,27 @@ void main() {\n\
             if sw > 0 && sh > 0 {
                 glViewport(0, 0, sw, sh);
             }
-            glUseProgram(if use_pq { self.prog_pq } else { self.prog });
+            if let Some(m) = two_plane_meta {
+                glUseProgram(self.prog_two);
+                glUniform1i(self.loc_two_tex, 0);
+                glUniform1i(self.loc_two_hdr, 1);
+                glUniform2f(self.loc_two_screen, width as f32, height as f32);
+                glUniform4f(self.loc_two_dst, m.dst[0] as f32, m.dst[1] as f32, m.dst[2] as f32, m.dst[3] as f32);
+                let occ_n = (m.occ_count as usize).min(HDR_MAX_OCCLUDERS);
+                glUniform1i(self.loc_two_occ_count, occ_n as GLint);
+                if occ_n > 0 {
+                    let mut occ_f = [0.0f32; HDR_MAX_OCCLUDERS * 4];
+                    for i in 0..occ_n {
+                        occ_f[i * 4] = m.occ[i][0] as f32;
+                        occ_f[i * 4 + 1] = m.occ[i][1] as f32;
+                        occ_f[i * 4 + 2] = m.occ[i][2] as f32;
+                        occ_f[i * 4 + 3] = m.occ[i][3] as f32;
+                    }
+                    glUniform4fv(self.loc_two_occ, occ_n as GLsizei, occ_f.as_ptr());
+                }
+            } else {
+                glUseProgram(if use_pq { self.prog_pq } else { self.prog });
+            }
             glBindVertexArray(self.vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             let took = began.elapsed().as_micros() as i32;
@@ -472,10 +680,16 @@ void main() {\n\
             unsafe {
                 eglMakeCurrent(self.dpy, self.surf, self.surf, self.ctx);
                 glDeleteTextures(1, &self.tex);
+                if self.tex_hdr != 0 {
+                    glDeleteTextures(1, &self.tex_hdr);
+                }
                 glDeleteVertexArrays(1, &self.vao);
                 glDeleteProgram(self.prog);
                 if self.prog_pq != 0 {
                     glDeleteProgram(self.prog_pq);
+                }
+                if self.prog_two != 0 {
+                    glDeleteProgram(self.prog_two);
                 }
                 Self::teardown_egl(self.dpy, self.surf, self.ctx);
             }
@@ -512,19 +726,25 @@ void main() {\n\
     /// memory is as large as it says.
     #[no_mangle]
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "system" fn Java_run_w10m_app_Native_draw(env: Env, _: *mut c_void, handle: i64, picture: *mut c_void, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
+    unsafe extern "system" fn Java_run_w10m_app_Native_draw(env: Env, _: *mut c_void, handle: i64, picture: *mut c_void, full_buf: *mut c_void, stride: i32, width: i32, height: i32, left: i32, top: i32, right: i32, bottom: i32, format: i32) -> i32 {
         if handle == 0 { return -1; }
         let state = &mut *(handle as *mut WindowState);
         let address: extern "system" fn(Env, *mut c_void) -> *const u8 = std::mem::transmute((**env)[GET_DIRECT_BUFFER_ADDRESS]);
+        let capacity: extern "system" fn(Env, *mut c_void) -> i64 = std::mem::transmute((**env)[GET_DIRECT_BUFFER_CAPACITY]);
         let from = address(env, picture);
         if from.is_null() { return -1; }
+        let (full, full_len) = if !full_buf.is_null() {
+            (address(env, full_buf), capacity(env, full_buf).max(0) as usize)
+        } else {
+            (ptr::null(), 0)
+        };
 
         if !state.gl_tried {
             state.gl_tried = true;
             state.gl = GlState::new(state.anw, state.hdr);
         }
         if let Some(gl) = state.gl.as_mut() {
-            let took = gl.draw(from, stride, width, height, left, top, right, bottom, format);
+            let took = gl.draw(from, full, full_len, stride, width, height, left, top, right, bottom, format);
             if took >= 0 { return took; }
             // Surface lost or swap failed; drop GL state so next surface recreates cleanly.
             state.gl = None;

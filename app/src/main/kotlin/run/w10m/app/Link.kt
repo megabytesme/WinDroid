@@ -13,9 +13,9 @@ import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
-/// The kernel's screen: memory it shares, with 4 bytes for a pixel (BGRA8 when format == 0, R10G10B10A2 PQ when format == 1),
-/// and lines that are `stride` bytes apart.
-class Frame(val width: Int, val height: Int, val stride: Int, val memory: ByteBuffer, @Volatile var format: Int = FORMAT_BGRA8) {
+/// The kernel's screen: memory it shares, with 4 bytes for a pixel (BGRA8 when format == 0, R10G10B10A2 PQ when format == 1,
+/// two-plane SDR + R10G10B10A2 PQ when format == 2), and lines that are `stride` bytes apart.
+class Frame(val width: Int, val height: Int, val stride: Int, val memory: ByteBuffer, val full: ByteBuffer, @Volatile var format: Int = FORMAT_BGRA8) {
     init {
         require(width > 0 && height > 0 && stride >= width * 4 && memory.isDirect && memory.capacity() >= stride.toLong() * height) { "a frame of $width x $height" }
     }
@@ -23,6 +23,7 @@ class Frame(val width: Int, val height: Int, val stride: Int, val memory: ByteBu
     companion object {
         const val FORMAT_BGRA8 = 0
         const val FORMAT_RGB10A2_PQ = 1
+        const val FORMAT_TWO_PLANE_HDR = 2
     }
 }
 
@@ -183,9 +184,14 @@ class Link(private val name: String, private var width: Int, private var height:
     private fun map(line: String, descriptor: FileDescriptor) {
         val (width, height, stride, start) = line.split(" ").drop(1).map { it.toInt() }
         try {
-            val all = FileInputStream(descriptor).channel.map(FileChannel.MapMode.READ_ONLY, 0, start + stride.toLong() * height)
+            val ch = FileInputStream(descriptor).channel
+            val need = start + stride.toLong() * height
+            val mapSize = maxOf(need, minOf(ch.size(), (56L shl 20)))
+            val all = ch.map(FileChannel.MapMode.READ_ONLY, 0, mapSize)
             all.position(start)
-            Frame(width, height, stride, all.slice()).let {
+            val sdr = all.slice()
+            all.position(0)
+            Frame(width, height, stride, sdr, all).let {
                 frame = it
                 listener.onFrame(it, null)
             }

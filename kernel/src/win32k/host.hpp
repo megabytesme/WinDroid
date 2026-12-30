@@ -14,13 +14,17 @@ constexpr i32 kScreenMost = 3840;  // pixels each way; what is not used takes no
 constexpr u64 kFrameSize = kFrameHeader + u64(kScreenMost) * kScreenMost * 4;
 constexpr u32 kFrameFormatBgra8 = 0;
 constexpr u32 kFrameFormatRgb10A2Pq = 1;
+constexpr u32 kFrameFormatTwoPlaneHdr = 2;
+constexpr u64 kHdrPlaneOffset = 32u << 20;
+constexpr u64 kHdrMetaOffset = 40;
+constexpr u32 kHdrMaxOccluders = 16;
 
 // scanout.cpp: what the window manager presents to the display itself. Rows of 32-bit pixels, some parts of them new;
 // rgba: red comes first (BGRA8/RGBA8); format: kFrameFormat*; count: the program's number for it. False when it does not fit the screen.
 struct Rect;
 bool flip(const u8* pixels, u32 pitch, i32 w, i32 h, const std::vector<Rect>& parts, bool rgba, u32 count, u32 format = kFrameFormatBgra8);
-// DirectFlip bypass for fullscreen R10G10B10A2 BT.2020 PQ swap chains when W10M dwmcore composes in BGRA8.
-void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h);
+// Records a raw R10G10B10A2 BT.2020 PQ swap chain plane for zero-CPU GPU two-plane compositing in w10m-screen.
+void flip_hdr_direct(const u8* pixels, u32 pitch, i32 w, i32 h, u32 hdr_pid = 0);
 void flip_statistics(u64 at);  // for D3DKMTGetDeviceState
 
 // Sets up the screen and the desktop's own picture (view.cpp), before anything runs.
